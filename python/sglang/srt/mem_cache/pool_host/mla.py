@@ -72,9 +72,15 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         dcp_rank: int = 0,
         *,
         pool_label: str = "kv",
+        hcu_host_register_chunk_mib: int = 0,
     ):
         self.override_kv_cache_dim = override_kv_cache_dim
         self.mtp_draft_device_pools = tuple(mtp_draft_device_pools)
+        self.hcu_host_register_chunk_mib = (
+            hcu_host_register_chunk_mib if _is_hcu and layout == "layer_first" else 0
+        )
+        if self.hcu_host_register_chunk_mib < 0:
+            raise ValueError("SGLANG_HISPARSE_HOST_REGISTER_CHUNK_MIB must be >= 0")
         super().__init__(
             device_pool,
             host_to_device_ratio,
@@ -212,12 +218,19 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.layout_dim = self.token_stride_size * self.layer_num
 
         alloc_func = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        registration_kwargs = {}
+        if self.hcu_host_register_chunk_mib:
+            registration_kwargs = dict(
+                chunk_limit_bytes=self.hcu_host_register_chunk_mib * 1024**2,
+                copy_unit_bytes=self.size * self.token_stride_size,
+            )
         buffer = alloc_func(
             dims,
             dtype=self.dtype,
             device=self.device,
             pin_memory=self.pin_memory,
             allocator=self.allocator,
+            **registration_kwargs,
         )
         return buffer
 

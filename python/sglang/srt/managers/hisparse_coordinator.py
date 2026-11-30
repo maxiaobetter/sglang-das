@@ -567,6 +567,9 @@ class HiSparseCoordinator:
                 page_size=self.mem_pool_device.page_size,
                 layout="layer_first",
                 override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
+                hcu_host_register_chunk_mib=(
+                    envs.SGLANG_HISPARSE_HOST_REGISTER_CHUNK_MIB.get()
+                ),
             )
             self.item_size_bytes = self.mem_pool_host.token_stride_size
         self.page_size = self.mem_pool_device.page_size
