@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import mmap
 import os
 from collections import defaultdict
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 from sglang.srt.utils import is_hcu
 
@@ -14,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 _is_hcu = is_hcu()
 _HIP_RUNTIME = None
+_HCU_HOST_REGISTER_MAPPED = 2
+_HIP_HOST_REGISTER_RETRY_ERRORS = (1, 2)  # invalid value, out of memory
 
 
 class HostTensorAllocator:
@@ -126,7 +131,7 @@ def _cuda_host_register(buffer: torch.Tensor) -> None:
     n_bytes = buffer.numel() * buffer.element_size()
     # HCU transfer kernels dereference host memory from the device. Register
     # those pages as mapped so hipHostGetDevicePointer can translate them.
-    flags = 2 if _is_hcu else 0
+    flags = _HCU_HOST_REGISTER_MAPPED if _is_hcu else 0
     rc = cudart.cudaHostRegister(buffer.data_ptr(), n_bytes, flags)
     if int(rc) != 0:
         raise RuntimeError(
@@ -137,9 +142,7 @@ def _cuda_host_register(buffer: torch.Tensor) -> None:
         )
 
 
-def _hip_host_get_device_pointer(host_ptr: int) -> int:
-    """Translate a mapped HCU host pointer into the device address space."""
-
+def _get_hip_runtime():
     import ctypes
 
     global _HIP_RUNTIME
@@ -153,12 +156,19 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
                 last_error = error
         if _HIP_RUNTIME is None:
             raise RuntimeError(
-                "Failed to load the HIP runtime for hipHostGetDevicePointer: "
+                "Failed to load the HIP runtime for host memory operations: "
                 f"{last_error}"
             )
+    return _HIP_RUNTIME
+
+
+def _hip_host_get_device_pointer(host_ptr: int) -> int:
+    """Translate a mapped HCU host pointer into the device address space."""
+
+    import ctypes
 
     device_ptr = ctypes.c_void_p()
-    rc = _HIP_RUNTIME.hipHostGetDevicePointer(
+    rc = _get_hip_runtime().hipHostGetDevicePointer(
         ctypes.byref(device_ptr), ctypes.c_void_p(host_ptr), ctypes.c_uint(0)
     )
     if int(rc) != 0 or device_ptr.value is None:
@@ -167,6 +177,72 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
             f"(rc={int(rc)}) for mapped host ptr={host_ptr:#x}."
         )
     return int(device_ptr.value)
+
+
+def _register_hcu_host_chunks(
+    buffer: torch.Tensor, chunk_limit_bytes: int, copy_unit_bytes: int
+) -> None:
+    cudart = torch.cuda.cudart()
+    base = buffer.data_ptr()
+    total = buffer.numel() * buffer.element_size()
+    page_bytes = mmap.PAGESIZE
+    configured_hugepage_bytes = {"2MB": 2**21, "1GB": 2**30}.get(
+        (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper(), page_bytes
+    )
+    if base % configured_hugepage_bytes == 0:
+        page_bytes = configured_hugepage_bytes
+    # Each HCU swap-in kernel uses a mapped layer base and indexes within
+    # that layer. Keep whole layers and OS pages within one registration.
+    alignment = math.lcm(copy_unit_bytes, page_bytes)
+    chunk_bytes = max(chunk_limit_bytes // alignment, 1) * alignment
+    registered_bases: list[int] = []
+    buffer._sglang_host_registration_bases = registered_bases
+    offset = 0
+    try:
+        while offset < total:
+            ptr = base + offset
+            size = min(chunk_bytes, total - offset)
+            while True:
+                rc = cudart.cudaHostRegister(ptr, size, _HCU_HOST_REGISTER_MAPPED)
+                status = int(rc)
+                if status == 0:
+                    break
+                pending = _get_hip_runtime().hipGetLastError()
+                if (
+                    status not in _HIP_HOST_REGISTER_RETRY_ERRORS
+                    or pending not in (0, status)
+                    or size <= alignment
+                ):
+                    raise RuntimeError(
+                        f"cudaHostRegister failed (rc={status}, "
+                        f"{cudart.cudaGetErrorString(rc)}, HIP last error={pending}) "
+                        f"at offset={offset} size={size} total={total} "
+                        f"alignment={alignment} for ptr={ptr:#x}"
+                    )
+                chunk_bytes = max(size // alignment // 2, 1) * alignment
+                logger.warning(
+                    "HiSparse HCU host registration retry (rc=%d): %d -> %d "
+                    "bytes at offset=%d total=%d",
+                    status,
+                    size,
+                    chunk_bytes,
+                    offset,
+                    total,
+                )
+                size = chunk_bytes
+            registered_bases.append(ptr)
+            offset += size
+    except BaseException:
+        _cuda_host_unregister(buffer)
+        raise
+    logger.info(
+        "HiSparse HCU mapped host registration complete: total=%d bytes, "
+        "chunks=%d, chunk_bytes=%d, alignment=%d",
+        total,
+        len(registered_bases),
+        chunk_bytes,
+        alignment,
+    )
 
 
 def kernel_accessible_host_ptr(tensor: torch.Tensor) -> int:
@@ -179,15 +255,21 @@ def kernel_accessible_host_ptr(tensor: torch.Tensor) -> int:
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     cudart = torch.cuda.cudart()
-    rc = cudart.cudaHostUnregister(buffer.data_ptr())
-    if int(rc) != 0:
-        # Best-effort on shutdown: warn, don't raise -- a leak is reclaimed at exit.
-        logger.warning(
-            "cudaHostUnregister failed (rc=%d, %s) for ptr=%#x",
-            int(rc),
-            cudart.cudaGetErrorString(rc),
-            buffer.data_ptr(),
-        )
+    registered_bases = getattr(buffer, "_sglang_host_registration_bases", None)
+    bases = registered_bases if registered_bases is not None else (buffer.data_ptr(),)
+    failed_bases = []
+    for ptr in reversed(bases):
+        rc = cudart.cudaHostUnregister(ptr)
+        if int(rc) != 0:
+            failed_bases.append(ptr)
+            logger.warning(
+                "cudaHostUnregister failed (rc=%d, %s) for ptr=%#x",
+                int(rc),
+                cudart.cudaGetErrorString(rc),
+                ptr,
+            )
+    if registered_bases is not None:
+        registered_bases[:] = reversed(failed_bases)
 
 
 def alloc_with_host_register(
@@ -196,6 +278,9 @@ def alloc_with_host_register(
     device: str,
     pin_memory: bool,
     allocator: HostTensorAllocator,
+    *,
+    chunk_limit_bytes: int = 0,
+    copy_unit_bytes: int = 0,
 ) -> torch.Tensor:
     """
     Allocate tensor and register host memory with cudaHostRegister.
@@ -203,7 +288,10 @@ def alloc_with_host_register(
     """
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
-        _cuda_host_register(buffer)
+        if chunk_limit_bytes:
+            _register_hcu_host_chunks(buffer, chunk_limit_bytes, copy_unit_bytes)
+        else:
+            _cuda_host_register(buffer)
     return buffer
 
 
