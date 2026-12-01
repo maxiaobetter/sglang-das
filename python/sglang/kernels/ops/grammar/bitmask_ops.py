@@ -126,6 +126,12 @@ def apply_token_bitmask_inplace_triton(
         grid = (num_rows * num_blocks,)
         NUM_SMS = triton.next_power_of_2(grid[0])
 
+    # Keep the same number of threads per block on HIP wave32 and wave64.
+    warp_size = (
+        triton.runtime.driver.active.get_current_target().warp_size
+        if torch.version.hip
+        else 32
+    )
     apply_token_bitmask_inplace_kernel[grid](
         logits,
         bitmask,
@@ -136,6 +142,6 @@ def apply_token_bitmask_inplace_triton(
         bitmask_shape[1],
         NUM_SMS,
         BLOCK_SIZE,
-        num_warps=BLOCK_SIZE // 32 // (16 // logits.element_size()),
+        num_warps=BLOCK_SIZE // warp_size // (16 // logits.element_size()),
         num_stages=3,
     )
