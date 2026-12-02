@@ -380,7 +380,7 @@ class EagerRunner(BaseRunner):
         model = self.model_runner.model
 
         input_embeds = kwargs.get("input_embeds")
-        if input_embeds is None:
+        if input_embeds is None and kwargs.get("pp_proxy_tensors") is None:
             input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
         with cp_shard_model_inputs(
             input_embeds, forward_batch.positions, forward_batch

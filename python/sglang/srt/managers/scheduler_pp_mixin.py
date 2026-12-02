@@ -30,6 +30,8 @@ from tqdm import tqdm
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.hidden_state import (
     get_pd_hidden_capture_layer_ids,
+)
+from sglang.srt.disaggregation.hidden_state import (
     get_pd_hidden_req_state as pd_hidden_state,
 )
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
@@ -63,6 +65,7 @@ from sglang.srt.sampling.sampling_observer_pp import (
     pop_auxiliary_output_from_pp_tensors,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import DynamicGradMode, broadcast_pyobj, point_to_point_pyobj
 from sglang.srt.utils.common import get_device_module, is_xpu
 
@@ -75,10 +78,11 @@ PPTransferStatus = Tuple[List[str], List[str]]
 PPReleasePayload = Union[List[str], PPTransferStatus]
 
 
-def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
+def _pp_can_skip_output_comm(batch: ScheduleBatch, *, pp_nextn: bool = False) -> bool:
     """Check if output send/recv can be skipped for this batch."""
     return (
         envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get()
+        and not pp_nextn
         and batch is not None
         and batch.forward_mode == ForwardMode.EXTEND
         and len(batch.reqs) == 1
@@ -1114,6 +1118,20 @@ class SchedulerPPMixin:
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
+        # On a PP EAGLE prefill server every active Mooncake sender writes
+        # bootstrap metadata. Relay the same per-request draft rows to them all.
+        if (
+            result.next_draft_input is not None
+            and batch.spec_algorithm == SpeculativeAlgorithm.EAGLE
+        ):
+            draft = result.next_draft_input
+            tensor_dict.update(
+                eagle_topk_p=draft.topk_p,
+                eagle_topk_index=draft.topk_index,
+                eagle_hidden_states=draft.hidden_states,
+            )
+            if draft.dsa_topk_indices is not None:
+                tensor_dict["eagle_dsa_topk_indices"] = draft.dsa_topk_indices
 
         if batch.return_logprob:
             logprob_dict = get_logprob_dict_from_result(result)
@@ -1143,6 +1161,7 @@ class SchedulerPPMixin:
         if not result.can_run_cuda_graph:
             return tensor_dict
         return {name: tensor.clone() for name, tensor in tensor_dict.items()}
+
     def _pp_should_owner_direct_pd_hidden(
         self: Scheduler, batch: ScheduleBatch
     ) -> bool:
@@ -1153,9 +1172,7 @@ class SchedulerPPMixin:
         if not batch or not get_pd_hidden_capture_layer_ids(batch.reqs):
             return False
         capture_reqs = [
-            req
-            for req in batch.reqs
-            if pd_hidden_state(req).capture_layer_ids
+            req for req in batch.reqs if pd_hidden_state(req).capture_layer_ids
         ]
         if not capture_reqs:
             return False
@@ -1173,9 +1190,7 @@ class SchedulerPPMixin:
         if proxy is None:
             return
         tensors = proxy.tensors
-        aux_keys = [
-            key for key in tensors if key.startswith("pd_aux_hidden_states_")
-        ]
+        aux_keys = [key for key in tensors if key.startswith("pd_aux_hidden_states_")]
         for key in aux_keys:
             tensors.pop(key, None)
 
@@ -1297,14 +1312,13 @@ class SchedulerPPMixin:
         d2h_event = self.device_module.Event()
         d2h_event.record(self.device_module.current_stream())
         return None, batch_result, d2h_event
+
     def _pp_prep_batch_result(
         self: Scheduler,
         batch: ScheduleBatch,
         mb_metadata: PPBatchMetadata,
         pp_outputs: PPProxyTensors,
     ):
-        from sglang.srt.managers.scheduler import GenerationBatchResult
-
         logits_output = None
         extend_input_len_per_req = None
         extend_logprob_start_len_per_req = None
@@ -1327,7 +1341,23 @@ class SchedulerPPMixin:
                 logits_output.auxiliary_device_output = auxiliary_output
         next_token_ids = pp_outputs["next_token_ids"].to(torch.int64)
         next_draft_input = None
-        if isinstance(batch, ScheduleBatch) and batch.spec_algorithm.is_dspark():
+        if (
+            isinstance(batch, ScheduleBatch)
+            and batch.spec_algorithm == SpeculativeAlgorithm.EAGLE
+        ):
+            from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+            next_draft_input = EagleDraftInput(
+                bonus_tokens=next_token_ids,
+                topk_p=pp_outputs["eagle_topk_p"],
+                topk_index=pp_outputs["eagle_topk_index"],
+                hidden_states=pp_outputs["eagle_hidden_states"],
+                dsa_topk_indices=pp_outputs.tensors.get("eagle_dsa_topk_indices"),
+                num_tokens_per_req=1,
+                num_tokens_for_logprob_per_req=1,
+            )
+            batch.spec_info = next_draft_input
+        elif isinstance(batch, ScheduleBatch) and batch.spec_algorithm.is_dspark():
             next_token_ids = next_token_ids.to(
                 device=batch.device,
                 dtype=torch.int64,
@@ -1389,7 +1419,9 @@ class SchedulerPPMixin:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
                 if (
                     not target.forward_mode.is_prebuilt()
-                    and not _pp_can_skip_output_comm(target)
+                    and not _pp_can_skip_output_comm(
+                        target, pp_nextn=self.server_args.pp_nextn
+                    )
                 ):
                     self.device_module.current_stream().wait_event(q_event)
                     with torch.profiler.record_function("send_res_dict_to_next_stage"):
@@ -1454,7 +1486,7 @@ class SchedulerPPMixin:
             target = mbs[next_mb_id]
             if target is None or target.forward_mode.is_prebuilt():
                 return
-            if _pp_can_skip_output_comm(target):
+            if _pp_can_skip_output_comm(target, pp_nextn=self.server_args.pp_nextn):
                 next_pp_outputs, batch_result, d2h_event = (
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
                 )
@@ -1597,7 +1629,9 @@ class SchedulerPPMixin:
         aborted = self.disagg_decode_prealloc_queue.locally_aborted_rids
         if aborted:
             bad_prealloc_rids = sorted(set(bad_prealloc_rids) | set(aborted))
-            good_prealloc_rids = sorted(set(good_prealloc_rids) - set(bad_prealloc_rids))
+            good_prealloc_rids = sorted(
+                set(good_prealloc_rids) - set(bad_prealloc_rids)
+            )
         # Same abort routing as the prefill bootstrap consensus above.
         aborted_rids = {
             decode_req.req.rid

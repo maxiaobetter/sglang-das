@@ -55,7 +55,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner import (
     DecodeCudaGraphRunner,
@@ -163,6 +168,33 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+def _pp_nextn_draft_extend_batch(batch: ScheduleBatch) -> ScheduleBatch:
+    """Give NextN its own batch view; the PP scheduler still owns the target batch."""
+    if not batch.forward_mode.is_decode():
+        return replace(batch, spec_algorithm=SpeculativeAlgorithm.EAGLE)
+
+    # IFB samples one target token per step. Fill the matching draft KV row
+    # with (target hidden at i, token at i+1) before this bigram can be cached.
+    bs = len(batch.reqs)
+    return replace(
+        batch,
+        spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        forward_mode=ForwardMode.EXTEND,
+        global_forward_mode=(
+            ForwardMode.EXTEND if batch.global_forward_mode is not None else None
+        ),
+        is_extend_in_batch=True,
+        extend_num_tokens=bs,
+        prefix_lens=[length - 1 for length in batch.seq_lens_cpu.tolist()],
+        extend_lens=[1] * bs,
+        extend_logprob_start_lens=[0] * bs,
+        extend_input_logprob_token_ids=None,
+        return_logprob=False,
+        chunked_req=None,
+        chunked_req_next_prompt_token=None,
+    )
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     def __init__(
         self,
@@ -215,8 +247,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_worker = TpModelWorker(
                 server_args=server_args,
                 gpu_id=gpu_id,
-                # spec workers don't support pipeline parallelism
-                ps=replace(ps, pp_rank=0),
+                # NextN is a complete local model on the last target PP stage.
+                ps=replace(ps, pp_rank=0, pp_size=1),
+                random_seed=target_worker.random_seed if server_args.pp_nextn else None,
                 nccl_port=nccl_port,
                 is_draft_worker=True,
                 # The draft runs at absolute target positions.
@@ -258,7 +291,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if (
             self.server_args.disaggregation_mode == DisaggregationMode.PREFILL.value
             and is_hcu()
-            and self.ps.pp_size == 1
+            and self.ps.pp_rank == self.ps.pp_size - 1
             and self.speculative_algorithm.is_eagle()
             and not self.speculative_algorithm.is_eagle3()
             and self.draft_runner.layer_info.num_effective_layers == 1
@@ -1355,9 +1388,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
 
     def forward_batch_generation(
-        self, batch: ScheduleBatch, on_publish=None, grammar_barrier=None
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
-        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        if (
+            batch.forward_mode.is_extend()
+            or batch.is_extend_in_batch
+            or pp_proxy_tensors is not None
+        ):
             # Target prefill
             target_capture_mode = (
                 CaptureHiddenMode.NULL
@@ -1366,6 +1407,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
+                pp_proxy_tensors=pp_proxy_tensors,
                 capture_hidden_mode=target_capture_mode,
                 return_hidden_states_before_norm=self.need_hidden_states_before_norm,
             )
@@ -1378,6 +1420,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 on_publish(batch_output.new_seq_lens)
 
             # Draft prefill
+            if pp_proxy_tensors is not None:
+                batch = _pp_nextn_draft_extend_batch(batch)
             with (
                 self.draft_worker.draft_tp_context(
                     self.draft_worker.draft_runner.tp_group

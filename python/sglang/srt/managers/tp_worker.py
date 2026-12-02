@@ -322,6 +322,7 @@ class TpModelWorker(BaseTpWorker):
         is_multi_layer_eagle: bool = False,
         context_length: Optional[int] = None,
         draft_attention_backend: Optional[str] = None,
+        random_seed: Optional[int] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -382,7 +383,10 @@ class TpModelWorker(BaseTpWorker):
 
         # Sync random seed across TP workers.
         # Elastic joiners cannot enter the launch-time WORLD broadcast.
-        if server_args.is_ep_joiner:
+        if random_seed is not None:
+            # The stage-local NextN inherits the seed already broadcast by its target.
+            self.random_seed = random_seed
+        elif server_args.is_ep_joiner:
             self.random_seed = get_device().random_seed
         else:
             self.random_seed = broadcast_pyobj(

@@ -134,13 +134,17 @@ def init_torch_distributed(
         ):
             _prewarm_tp_lm_head_all_to_all()
 
+    tp_group = get_tp_group()
+    # A PP NextN draft is constructed only on the final target stage.
+    memory_group = (
+        tp_group if is_draft_worker and server_args.pp_nextn else get_world_group()
+    )
     pre_model_load_memory = get_available_gpu_memory(
         device,
         ps.gpu_id,
-        distributed=get_world_group().world_size > 1,
-        cpu_group=get_world_group().cpu_group,
+        distributed=memory_group.world_size > 1,
+        cpu_group=memory_group.cpu_group,
     )
-    tp_group = get_tp_group()
     pp_group = get_pp_group()
     attention_tp_group = get_parallel().attn_tp_group
 

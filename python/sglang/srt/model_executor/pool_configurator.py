@@ -208,8 +208,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # num_kv_heads, dtype), which holds for EAGLE/MTP draft models that
         # reuse the target architecture's attention config.
         if (
-            kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
-        ) and not kvc.is_draft_worker:
+            (kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone())
+            and not kvc.is_draft_worker
+            and kvc.ps.pp_rank == kvc.ps.pp_size - 1
+        ):
             eagle_draft_num_layers = kvc.spec_aux_config.eagle_draft_num_layers
             if (
                 eagle_draft_num_layers is not None
@@ -246,7 +248,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         kvc.server_args.enable_dsa_cache_layer_split
                         and kvc.server_args.disaggregation_mode == "prefill"
                         and is_hcu()
-                        and kvc.ps.pp_size == 1
                         and get_parallel().attn_cp_size > 1
                         and kvc.spec_algorithm.is_eagle()
                         and not kvc.spec_algorithm.is_eagle3()

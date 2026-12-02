@@ -120,6 +120,7 @@ def resolve_layer_indices(
     model_config: ModelConfig,
     is_draft_worker: bool,
     spec_algorithm: SpeculativeAlgorithm,
+    pp_nextn: bool = False,
 ) -> ModelLayerInfo:
     # For MTP models like DeepSeek-V3 or GLM-4.5, the MTP layer(s) are used separately as draft
     # models for speculative decoding. In those cases, `num_nextn_predict_layers` is used to
@@ -137,12 +138,12 @@ def resolve_layer_indices(
     if loop_num > 1:
         num_effective_layers = num_effective_layers * loop_num
 
-    _assert_pp_mtp_compat(
-        model_has_mtp_layers=model_has_mtp_layers,
-        spec_algorithm=spec_algorithm,
-        num_effective_layers=num_effective_layers,
-        model_num_layers=model_num_layers,
-    )
+    if model_has_mtp_layers and num_effective_layers != model_num_layers:
+        assert (
+            spec_algorithm.is_none()
+            or spec_algorithm.is_dspark()
+            or (pp_nextn and not is_draft_worker)
+        ), "PP is not compatible with MTP models."
 
     return ModelLayerInfo(
         start_layer=pp_range.start_layer,
@@ -188,24 +189,6 @@ def _resolve_pp_layer_range(*, model: Any, model_num_layers: int) -> _PPLayerRan
         start_layer=getattr(model, "start_layer", 0),
         end_layer=getattr(model, "end_layer", model_num_layers),
     )
-
-
-def _assert_pp_mtp_compat(
-    *,
-    model_has_mtp_layers: bool,
-    spec_algorithm: SpeculativeAlgorithm,
-    num_effective_layers: int,
-    model_num_layers: int,
-) -> None:
-    assert (
-        (not model_has_mtp_layers)
-        or (spec_algorithm.is_none())
-        or spec_algorithm.is_dspark()
-        or (
-            (not spec_algorithm.is_none())
-            and (num_effective_layers == model_num_layers)
-        )
-    ), "PP is not compatible with MTP models."
 
 
 def adjust_hybrid_swa_layer_ids(

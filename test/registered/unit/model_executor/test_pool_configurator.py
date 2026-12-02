@@ -685,6 +685,20 @@ class TestAllSWAConfigurator(CustomTestCase):
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
 
+    def test_pp_budget_includes_nextn_only_on_its_owner(self):
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(self, num_layers=4, speculative_algorithm="EAGLE")
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+        costs = []
+        with mock_cpu_env():
+            for rank in (0, 1):
+                mr.ps = SimpleNamespace(pp_rank=rank, pp_size=2, attn_dp_size=1)
+                costs.append(DefaultPoolConfigurator(mr)._cell_size)
+        self.assertEqual(costs, [4 * _full_per_token(mr), 5 * _full_per_token(mr)])
+
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""
         available = 10_000_000

@@ -453,6 +453,13 @@ class Scheduler(
         self.spec_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
+        # PP IFB schedules one target token per decode step. Keep the configured
+        # EAGLE algorithm for worker construction, memory sizing and bigram radix keys.
+        self.batch_spec_algorithm = (
+            SpeculativeAlgorithm.NONE
+            if server_args.pp_nextn and server_args.disaggregation_mode == "null"
+            else self.spec_algorithm
+        )
         self.page_size = get_schedule().page_size
         self.enable_hierarchical_cache = get_memory().enable_hierarchical_cache
         self.enable_session_radix_cache = get_memory().enable_session_radix_cache
@@ -941,7 +948,9 @@ class Scheduler(
             self.tp_worker = TpModelWorker(**worker_kwargs)
 
     def maybe_init_draft_worker(self):
-        if self.spec_algorithm.is_none():
+        if self.spec_algorithm.is_none() or (
+            self.server_args.pp_nextn and self.ps.pp_rank != self.ps.pp_size - 1
+        ):
             self.draft_worker = None
             self.external_corpus_manager = None
             return
@@ -1041,10 +1050,7 @@ class Scheduler(
             model_runner.post_capture_elastic_ep_recover()
 
         # Dispatch the model worker
-        if self.spec_algorithm.is_none():
-            self.model_worker = self.tp_worker
-        else:
-            self.model_worker = self.draft_worker
+        self.model_worker = self.draft_worker or self.tp_worker
 
         # Get token and memory info from the model worker
         (
@@ -1431,7 +1437,13 @@ class Scheduler(
         if self.spec_algorithm.carries_draft_hidden_states():
             # `draft_runner` aliases `draft_runner_list[0]` in the multi-layer
             # worker, so a single accessor covers both shapes.
-            draft_runner = self.draft_worker.draft_worker.draft_runner
+            # All PP senders use the same PD metadata ABI. The bundled NextN
+            # has the target's hidden width/dtype, including on target-only stages.
+            draft_runner = (
+                self.draft_worker.draft_worker.draft_runner
+                if self.draft_worker is not None
+                else self.tp_worker.model_runner
+            )
             disagg_hidden_size, disagg_hidden_states_dtype = (
                 get_draft_recurrent_hidden_state_spec(draft_runner)
             )
@@ -1597,7 +1609,7 @@ class Scheduler(
             attn_backends = (self.tp_worker.model_runner.attn_backend,)
         needs_cpu_seq_lens = decide_needs_cpu_seq_lens(self.server_args, attn_backends)
         needs_confidence_relay = decide_needs_confidence_relay(self.server_args)
-        self.future_map = self.spec_algorithm.create_future_map(
+        self.future_map = self.batch_spec_algorithm.create_future_map(
             self.device,
             self.req_to_token_pool,
             needs_cpu_seq_lens=needs_cpu_seq_lens,
@@ -2219,7 +2231,7 @@ class Scheduler(
             server_args=self.server_args,
             model_config=self.model_config,
             enable_overlap=self.enable_overlap,
-            spec_algorithm=self.spec_algorithm,
+            spec_algorithm=self.batch_spec_algorithm,
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_pd_decode_step_context=self.get_pd_decode_step_context,
             set_dp_scheduler_epoch=self.set_dp_scheduler_epoch,
@@ -3201,7 +3213,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             enable_overlap=self.enable_overlap,
-            spec_algorithm=self.spec_algorithm,
+            spec_algorithm=self.batch_spec_algorithm,
         )
 
         req_pool_indices = [r.req_pool_idx for r in reqs]
@@ -3340,7 +3352,7 @@ class Scheduler(
         need_mlp_sync = self.require_mlp_sync
         if (
             need_mlp_sync
-            and not self.spec_algorithm.is_none()
+            and not self.batch_spec_algorithm.is_none()
             and not get_spec().speculative_skip_dp_mlp_sync
         ):
             # NOTE: This branch makes sure prefill and decode batches will not be mixed when spec and dp-attn is enabled.
@@ -3648,7 +3660,7 @@ class Scheduler(
             self.tree_cache,
             self.model_config,
             self.enable_overlap,
-            self.spec_algorithm,
+            self.batch_spec_algorithm,
             chunked_req=self.chunked_req,
         )
 
@@ -4010,6 +4022,14 @@ class Scheduler(
                 self._relay_forward_payload(batch.req_pool_indices, batch_result)
                 batch.input_ids = None
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
+            elif self.server_args.pp_nextn:
+                # Keep activations and sampled IDs on device until the PP ring
+                # returns this microbatch. Only the final worker runs draft-extend.
+                resolve_forward_inputs(batch, self.future_map)
+                batch_result = self.model_worker.forward_batch_generation(
+                    batch, pp_proxy_tensors=pp_proxy_tensors
+                )
+                self.update_cache_from_scheduler(batch, batch_result)
             elif not batch.spec_algorithm.is_none():
                 # Non-overlap: drive the V2 worker synchronously (no
                 # future_map relay / on_publish).

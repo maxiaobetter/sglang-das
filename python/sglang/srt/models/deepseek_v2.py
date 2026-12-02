@@ -2883,6 +2883,13 @@ class DeepseekV2DecoderLayer(nn.Module):
         return output
 
 
+def _owns_input_embedding(pp_group, speculative_algorithm: str | None) -> bool:
+    # NextN shares the checkpoint embedding shard and LM head on the last stage.
+    return pp_group.is_first_rank or (
+        pp_group.is_last_rank and speculative_algorithm == "EAGLE"
+    )
+
+
 class DeepseekV2Model(nn.Module):
     fall_back_to_pt_during_load = False
 
@@ -2908,7 +2915,7 @@ class DeepseekV2Model(nn.Module):
         else:
             self.cp_size = None
 
-        if self.pp_group.is_first_rank:
+        if _owns_input_embedding(self.pp_group, get_spec().speculative_algorithm):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -3274,7 +3281,9 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         )
 
         if self.pp_group.is_last_rank:
-            if self.pp_group.world_size == 1 and config.tie_word_embeddings:
+            if config.tie_word_embeddings and not isinstance(
+                self.model.embed_tokens, PPMissingLayer
+            ):
                 self.lm_head = self.model.embed_tokens
             else:
                 self.lm_head = ParallelLMHead(

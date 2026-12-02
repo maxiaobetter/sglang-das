@@ -817,7 +817,7 @@ class SchedulerMetricsReporter:
 
         spec_num_steps = 0
         spec_num_draft_tokens = 0
-        if self.scheduler.spec_algorithm.is_none():
+        if self.spec_num_forward_ct == 0:
             spec_accept_length = 0
             spec_accept_rate = 0
             spec_cap_length = 0

@@ -5022,6 +5022,17 @@ class ServerArgs:
         prefill backend (this folds in the old
         --enforce-piecewise-cuda-graph contract).
         """
+        if self.pp_nextn:
+            # The PP forward carries activation proxies. Its IFB decode step
+            # has one target token per request, not a captured verify window.
+            for phase in Phase.ALL:
+                config = getattr(self.cuda_graph_config, phase)
+                if config.backend != Backend.DISABLED:
+                    if (phase, "backend") in self._cuda_graph_config_locked:
+                        raise ValueError(f"PP NextN requires eager {phase}.")
+                    logger.info("Using eager %s for PP NextN.", phase)
+                    config.backend = Backend.DISABLED
+            return
         if (Phase.PREFILL, "backend") in self._cuda_graph_config_locked:
             return
 
@@ -10078,6 +10089,34 @@ class ServerArgs:
                 "(DeepSeek-V4 non-EP DP TBO path)."
             )
 
+    @property
+    def pp_nextn(self) -> bool:
+        return self.pp_size > 1 and self.speculative_algorithm in ("EAGLE", "NEXTN")
+
+    def _check_pp_nextn(self):
+        model = self.get_model_config()
+        if (
+            self.disaggregation_mode not in ("null", "prefill")
+            or model.hf_config.architectures[0]
+            not in (
+                "GlmMoeDsaForCausalLM",
+                "DeepseekV3ForCausalLM",
+                "DeepseekV32ForCausalLM",
+            )
+            or model.num_nextn_predict_layers != 1
+            or self.enable_multi_layer_eagle
+            or self.speculative_eagle_topk != 1
+            or self.speculative_draft_model_path != self.model_path
+            or (self.speculative_draft_model_revision or "main")
+            != (self.revision or "main")
+        ):
+            raise ValueError(
+                "PP EAGLE requires IFB or PD prefill, topk=1 and a bundled single-layer "
+                "GLM DSA or DeepSeek V3/V3.2 NextN from the target checkpoint."
+            )
+        if (self.speculative_draft_load_format or self.load_format) == "presharded":
+            raise ValueError("The presharded draft loader requires all PP stages.")
+
     def check_server_args(self):
         # Check parallel size constraints
         if self.ep_join_mode != "scale":
@@ -10107,10 +10146,12 @@ class ServerArgs:
             pp_dspark_prefill = (
                 self.speculative_algorithm or ""
             ).upper() == "DSPARK" and self.disaggregation_mode == "prefill"
-            assert self.speculative_algorithm is None or pp_dspark_prefill, (
-                "Pipeline parallelism with speculative decoding is only supported "
-                "for DSPARK on a PD prefill server"
-            )
+            if self.speculative_algorithm == "EAGLE":
+                self._check_pp_nextn()
+            else:
+                assert (
+                    self.speculative_algorithm is None or pp_dspark_prefill
+                ), "PP supports single-layer EAGLE NextN or DSPARK on a PD prefill server"
             assert self.min_free_slots_delay is None, (
                 "--min-free-slots-delay is not supported with pipeline "
                 "parallelism: allocatable slots per microbatch are bounded by "

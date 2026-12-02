@@ -677,6 +677,7 @@ class ModelRunner:
             model_config=self.model_config,
             is_draft_worker=self.is_draft_worker,
             spec_algorithm=self.spec_algorithm,
+            pp_nextn=self.server_args.pp_nextn,
         )
         adjust_hybrid_swa_layer_ids(
             model_config=self.model_config,
