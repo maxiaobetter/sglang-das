@@ -239,6 +239,9 @@ def _hcu_mqa_logits(
     ke: torch.Tensor,
     kv_scale: Optional[torch.Tensor],
 ) -> torch.Tensor:
+    if kv.dtype == torch.bfloat16 and kv.ndim == 3:
+        # The cache accessor retains a singleton KV head; LightOp BF16 uses [N, D].
+        kv = kv.squeeze(1)
     return lightop_attention.mqa_logits(
         q,
         kv,

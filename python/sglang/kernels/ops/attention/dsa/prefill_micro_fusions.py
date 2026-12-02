@@ -56,11 +56,11 @@ def _packed_kv_store(
     source_index = tl.max_contiguous(tl.multiple_of(source_row * 164 + col, 4), 4)
     target_index = tl.max_contiguous(tl.multiple_of(target * 164 + col, 4), 4)
     value = tl.load(gathered + source_index, mask=row < n)
-    tl.store(cache + target_index, value, mask=row < n)
+    tl.store(cache + target_index, value, mask=(row < n) & (target >= 0))
 
 
 def store_interleaved_packed_kv(gathered, loc, cache, cp_size, physical_rank_len):
-    """Store gathered rows at allocator-owned, unique physical cache locations."""
+    """Store gathered rows at unique cache locations, skipping unmapped rows."""
     assert gathered.dtype == cache.dtype == torch.uint8
     assert gathered.ndim == cache.ndim == 2
     assert gathered.shape == (cp_size * physical_rank_len, 656)

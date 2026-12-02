@@ -290,8 +290,7 @@ def load_model_with_memory_saver(
         is_qwen4_exp = model_type == "qwen4_exp"
     if server_args.ple_offload_embedding and not is_qwen4_exp:
         raise ValueError(
-            "--ple-offload-embedding only supports "
-            "Qwen4ExpForConditionalGeneration"
+            "--ple-offload-embedding only supports " "Qwen4ExpForConditionalGeneration"
         )
     if is_qwen4_exp:
         model_config.hf_text_config.ple_offload_embedding = (
@@ -380,7 +379,7 @@ def dist_barrier_after_load(
                 timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
                 wait_all_ranks=True,
             )
-        except RuntimeError:
+        except RuntimeError as exc:
             raise ValueError(
                 f"TP rank {tp_rank} could finish the model loading, but there are other ranks that didn't finish loading. It is likely due to unexpected failures (e.g., OOM) or a slow node."
-            ) from None
+            ) from exc

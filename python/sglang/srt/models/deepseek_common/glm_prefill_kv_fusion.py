@@ -48,6 +48,7 @@ def use_fused_kv_producer(attn, batch, latent):
     from sglang.srt.layers.rotary_embedding.rope_variant import (
         DeepseekScalingRotaryEmbedding,
     )
+    from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
     norm, rope = attn.kv_a_layernorm, attn.rotary_emb
@@ -55,11 +56,10 @@ def use_fused_kv_producer(attn, batch, latent):
     loc = batch.out_cache_loc
     metadata = batch.attn_cp_metadata
     logical = metadata.per_rank_logical_token or metadata.per_rank_actual_token
-    # A wrapped/compact pool owns additional location translations. Keep those
-    # paths on their original writer rather than guessing physical cache IDs.
+    # Only admit pools with an explicit writer for FlashMLA's packed cache rows.
     if not (
         not _use_aiter
-        and type(pool) is DSATokenToKVPool
+        and type(pool) in (DSATokenToKVPool, LayerSplitDSATokenToKVPool)
         and pool.dsa_kv_cache_store_fp8
         and pool.kv_cache_dim == 656
         and pool.layer_transfer_counter is None
@@ -108,6 +108,8 @@ def use_fused_kv_producer(attn, batch, latent):
 def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
     from lightop.rmsnorm import fused_rms_norm_rope_contiguous_q_cat
 
+    from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
+
     tokens = latent.shape[0]
     packed_kv = torch.empty((tokens, 656), dtype=torch.uint8, device=latent.device)
     local_slots = torch.arange(tokens, dtype=torch.int64, device=latent.device)
@@ -137,20 +139,22 @@ def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
     # bytes, including scales and BF16 RoPE, rather than re-quantizing remote K.
     # Interleave's existing gather handles logical lengths and physical padding.
     with torch.profiler.record_function("glm_prefill_packed_kv_cp_gather_store"):
-        cache = get_token_to_kv_pool().get_key_buffer(attn.attn_mqa.layer_id)
-        cache_bytes = cache.view(torch.uint8).view(-1, 656)
-        if (
-            envs.SGLANG_GLM_OPT_PREFILL.get()
-            or envs.SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE.get()
-        ):
-            # Eligibility already excludes compact/layer-split pools and
-            # layer-transfer counters; these locations are physical cache IDs.
-            get_cp_strategy().gather_packed_kv_cache_and_store(
-                packed_kv, batch, cache_bytes
-            )
+        pool = get_token_to_kv_pool()
+        strategy = get_cp_strategy()
+        if type(pool) is LayerSplitDSATokenToKVPool:
+            full_kv = strategy.gather_kv_cache(packed_kv, batch)
+            pool.set_packed_mla_kv_buffer(attn.attn_mqa, batch.out_cache_loc, full_kv)
         else:
-            full_kv = get_cp_strategy().gather_kv_cache(packed_kv, batch)
-            cache_bytes.index_copy_(0, batch.out_cache_loc, full_kv)
+            cache = pool.get_key_buffer(attn.attn_mqa.layer_id)
+            cache_bytes = cache.view(torch.uint8).view(-1, 656)
+            if (
+                envs.SGLANG_GLM_OPT_PREFILL.get()
+                or envs.SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE.get()
+            ):
+                strategy.gather_packed_kv_cache_and_store(packed_kv, batch, cache_bytes)
+            else:
+                full_kv = strategy.gather_kv_cache(packed_kv, batch)
+                cache_bytes.index_copy_(0, batch.out_cache_loc, full_kv)
     report(attn, "KV RMSNorm + Q/K RoPE + FP8 store; packed CP exchange")
     # Only the prefix path is eligible: its attention already reads quantized
     # cache rows. A cold prefill must keep the original unquantized BF16 K path.
