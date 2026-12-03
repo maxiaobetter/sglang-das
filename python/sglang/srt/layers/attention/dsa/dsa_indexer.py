@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -1309,7 +1310,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if sparse_route is None:
                 if use_mask_topk and not hasattr(self, "_hcu_sparse_mqa_skip_logged"):
                     logger.info(
-                        "DSA HCU sparse Page-MQA not selected, using dense paged MQA"
+                        "DSA HCU sparse Page-MQA not selected: mode=%s bs=%s q=%s kv=%s/%s bt=%s/%s max_seq=%s page=%s topk=%s method=%s arch=%s cus=%s mtp=%s",
+                        forward_mode,
+                        forward_batch.batch_size,
+                        tuple(active_q.shape),
+                        tuple(kv_cache.shape),
+                        tuple(kv_cache.stride()),
+                        tuple(block_tables.shape),
+                        tuple(block_tables.stride()),
+                        max_seq_len,
+                        page_size,
+                        self.index_topk,
+                        metadata.topk_transform_method.name,
+                        self.hcu_arch_name,
+                        self.sm_count,
+                        getattr(getattr(forward_batch, "spec_info", None), "num_tokens_per_req", None),
                     )
                     self._hcu_sparse_mqa_skip_logged = True
                 logits = _hcu_paged_mqa_logits(
@@ -1321,35 +1336,74 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     paged_schedule_metadata,
                     max_seq_len,
                 )
-            elif sparse_route.group_size == 1:
-                from lightop.gemmopt import page_mqa_logits_sparse_mask
-
-                logits, sparse_mask = page_mqa_logits_sparse_mask(
-                    active_q,
-                    kv_cache,
-                    active_weights,
-                    seqlens_32,
-                    block_tables,
-                    None,
-                    max_seq_len,
-                    clean_logits=True,
-                    num_warps=4,
-                )
             else:
-                from lightop.gemmopt import page_mqa_logits_sparse_mask_grouped
+                _hcu_mqa_used = False
+                if os.environ.get("SGLANG_HCU_OPT_MQA_TOPK", "0") == "1":
+                    try:
+                        import hcu_ops as _hcu_mqa_ops
+                        if _hcu_mqa_ops.mqa_logits_supported(
+                            active_q,
+                            kv_cache,
+                            active_weights,
+                            sparse_route.group_size,
+                            seqlens_32,
+                            block_tables,
+                            max_seq_len,
+                        ):
+                            _hist_lens = metadata.get_seqlens_expanded()
+                            logits, sparse_mask = _hcu_mqa_ops.mqa_logits(
+                                active_q,
+                                kv_cache,
+                                active_weights,
+                                seqlens_32,
+                                block_tables,
+                                max_seq_len,
+                                sparse_route.group_size,
+                                hist_lens=_hist_lens,
+                            )
+                            _hcu_mqa_used = True
+                            if not hasattr(self, "_hcu_mqa_ops_hit_logged"):
+                                logger.info(
+                                    "DSA hcu_ops.mqa_logits selected: group_size=%s rows=%s max_seq=%s",
+                                    sparse_route.group_size,
+                                    active_q.shape[0],
+                                    max_seq_len,
+                                )
+                                self._hcu_mqa_ops_hit_logged = True
+                    except Exception as _exc:
+                        if not hasattr(self, "_hcu_mqa_err_logged"):
+                            logger.warning("hcu_ops.mqa_logits fallback: %s", _exc)
+                            self._hcu_mqa_err_logged = True
+                if not _hcu_mqa_used:
+                    if sparse_route.group_size == 1:
+                        from lightop.gemmopt import page_mqa_logits_sparse_mask
 
-                logits, sparse_mask = page_mqa_logits_sparse_mask_grouped(
-                    active_q,
-                    kv_cache,
-                    active_weights,
-                    seqlens_32,
-                    block_tables,
-                    None,
-                    max_seq_len,
-                    clean_logits=True,
-                    num_warps=4,
-                    group_size=sparse_route.group_size,
-                )
+                        logits, sparse_mask = page_mqa_logits_sparse_mask(
+                            active_q,
+                            kv_cache,
+                            active_weights,
+                            seqlens_32,
+                            block_tables,
+                            None,
+                            max_seq_len,
+                            clean_logits=True,
+                            num_warps=4,
+                        )
+                    else:
+                        from lightop.gemmopt import page_mqa_logits_sparse_mask_grouped
+
+                        logits, sparse_mask = page_mqa_logits_sparse_mask_grouped(
+                            active_q,
+                            kv_cache,
+                            active_weights,
+                            seqlens_32,
+                            block_tables,
+                            None,
+                            max_seq_len,
+                            clean_logits=True,
+                            num_warps=4,
+                            group_size=sparse_route.group_size,
+                        )
             if use_int8_index_cache and not hasattr(
                 self, "_hcu_int8_indexer_path_logged"
             ):

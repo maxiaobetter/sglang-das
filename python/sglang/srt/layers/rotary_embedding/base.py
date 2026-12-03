@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 # HCU/HIP rejects rotary_embedding_kernel when blockDim exceeds the compiled
 # launch bound (256). The installed sgl_kernel host code launches
 # min(num_q_heads * rot_dim / 2, 512), which is 512 for full-head MLA.
-_HCU_ROPE_MAX_THREADS = 256
+_HCU_ROPE_MAX_THREADS = int(os.environ.get("SGLANG_HCU_ROPE_MAX_THREADS", "256"))
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()

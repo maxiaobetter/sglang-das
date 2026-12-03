@@ -311,15 +311,20 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
         # TODO: add cutlass_scaled_mm_azp support
-        if _use_fused_rms_quant and input_quant_args is not None:
+        if isinstance(x, tuple) and len(x) == 3:
+            x_q, x_scale, _out_dtype = x
+        elif input_quant_args is not None:
             assert len(input_quant_args) == 2
             x_q, x_scale = input_quant_args
-        elif _use_fused_silu_mul_quant and silu_quant_args is not None:
+            _out_dtype = x.dtype
+        elif silu_quant_args is not None:
             x_q, x_scale = silu_quant_args
+            _out_dtype = x.dtype
         else:
             x_q, x_scale = per_token_quant_int8(x)
+            _out_dtype = x.dtype
 
-        # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias)
+        # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=_out_dtype, bias=bias)
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]
@@ -362,7 +367,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 x_scale,
                 layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -372,7 +377,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -381,7 +386,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         else:
@@ -390,7 +395,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
 

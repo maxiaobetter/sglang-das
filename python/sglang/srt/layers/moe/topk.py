@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import math
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -1984,6 +1985,30 @@ def biased_grouped_topk_gpu(
             apply_routed_scaling_factor_on_output,
         )
     elif _use_lightop:
+        if (
+            _is_hcu
+            and os.environ.get("SGLANG_HCU_FUSED_GATE", "0") == "1"
+            and num_expert_group == 1
+            and topk_group == 1
+            and num_fused_shared_experts == 0
+            and renormalize
+            and not _eplb_remap_enabled()
+        ):
+            try:
+                import hcu_ops as _hcu_gate_ops
+                if _hcu_gate_ops.moe_gate_supported(gating_output, correction_bias, topk):
+                    topk_weights, topk_ids = _hcu_gate_ops.moe_gate_topk(
+                        gating_output,
+                        correction_bias,
+                        topk,
+                        routed_scaling_factor,
+                        apply_routed_scaling_factor_on_output,
+                        num_token_non_padded,
+                    )
+                    topk_ids._hcu_gate_padded = True
+                    return topk_weights, topk_ids
+            except Exception:
+                pass
         topk_weights, topk_ids = torch.ops.sglang.moe_fused_gate_hcu(
             gating_output,
             correction_bias,
@@ -2346,6 +2371,13 @@ def _post_process_topk_ids(
         and (get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe)
     )
     hip_deepep_postprocessed = False
+    if (
+        _is_hcu
+        and getattr(topk_ids, "_hcu_gate_padded", False)
+        and num_fused_shared_experts == 0
+        and not _eplb_remap_enabled()
+    ):
+        return topk_ids, topk_weights, topk_ids
     if _is_cuda:
         # LP path: solve LP outside torch.compile (the solver contains an
         # EP all-reduce that can't run inside compiled regions).

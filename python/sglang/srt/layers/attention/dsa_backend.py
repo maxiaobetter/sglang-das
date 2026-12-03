@@ -2444,6 +2444,14 @@ class DeepseekSparseAttnBackend(
                         )
                         self._hcu_draft_concat_shapes.add(signature)
                     return output
+        if _is_hcu and os.environ.get("SGLANG_HCU_MLA_QCAT", "0") == "1":
+            try:
+                import hcu_ops as _hcu_adj_ops
+                _q_adj = _hcu_adj_ops.adjacent_q_all(q_nope, q_rope)
+                if _q_adj is not None:
+                    return _q_adj
+            except Exception:
+                pass
         return concat_mla_absorb_q_general(q_nope, q_rope)
 
     def forward_extend(

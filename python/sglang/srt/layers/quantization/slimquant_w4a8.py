@@ -305,13 +305,18 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
         input_quant_args: Optional[list[torch.Tensor]] = None,
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ):
-        if _use_fused_rms_quant and input_quant_args is not None:
+        if isinstance(x, tuple) and len(x) == 3:
+            x_q, x_scale, _out_dtype = x
+        elif input_quant_args is not None:
             assert len(input_quant_args) == 2
             x_q, x_scale = input_quant_args
-        elif _use_fused_silu_mul_quant and silu_quant_args is not None:
+            _out_dtype = x.dtype
+        elif silu_quant_args is not None:
             x_q, x_scale = silu_quant_args
+            _out_dtype = x.dtype
         else:
             x_q, x_scale = per_token_quant_int8(x)
+            _out_dtype = x.dtype
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]
@@ -358,7 +363,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -369,7 +374,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -378,7 +383,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=None,
             )
         else:
@@ -387,7 +392,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
 

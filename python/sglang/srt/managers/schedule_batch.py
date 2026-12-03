@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
@@ -1172,7 +1174,13 @@ class Req(ReqDllmMixin):
         # retracted request is rebootstrapped. Set in pause_generation(retract)
         # and consumed in the decode transfer commit; never plumbed to prefill.
         self.pd_rebootstrap_forced_output_id: Optional[int] = None
-        self.skip_radix_cache_insert = bootstrap_host == FAKE_BOOTSTRAP_HOST
+        # Benchmark hook: fake-bootstrap requests normally never populate the radix
+        # cache. Real PD prefill workers DO cache the prefill KV after transfer, so
+        # allow opt-in insertion to measure P-side prefix-cache behaviour.
+        self.skip_radix_cache_insert = (
+            bootstrap_host == FAKE_BOOTSTRAP_HOST
+            and os.environ.get("SGLANG_BENCH_FAKE_CACHE_INSERT", "0") != "1"
+        )
         self.disagg_kv_sender: Optional[BaseKVSender] = None
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank

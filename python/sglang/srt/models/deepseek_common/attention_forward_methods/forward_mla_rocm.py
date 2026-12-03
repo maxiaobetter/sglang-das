@@ -10,6 +10,7 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -198,6 +199,7 @@ def rocm_absorb_q_bmm(
     *,
     is_capture_mode: bool,
     forward_batch: Optional[ForwardBatch] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Absorb ``q_nope @ w_kc`` on HIP/AITER (pre-transpose layout)."""
     # TODO(haishaw): add bmm_fp8 to ROCm
@@ -240,6 +242,7 @@ def rocm_absorb_q_bmm(
                 attn,
                 q_nope.to(torch.bfloat16).transpose(0, 1),
                 _scaled_bmm_weight(attn.w_kc, attn.w_scale),
+                out=out,
                 forward_batch=forward_batch,
             )
     return q_nope_out
@@ -649,13 +652,10 @@ class DeepseekMLARocmForwardMixin:
         topk_indices = None
         kv_fusion = False
         if self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
+            _qkv_latent_packed = get_attn_tp_context().fetch_qkv_latent()
+            q, latent_cache = _qkv_latent_packed.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                dim=-1,
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
@@ -678,7 +678,40 @@ class DeepseekMLARocmForwardMixin:
                 )
 
             # Defer only KV RMSNorm; the indexer still consumes normalized Q.
-            if lightop_plan is not None:
+            if (
+                _is_hcu
+                and os.environ.get("SGLANG_HCU_FUSED_INT8_NORM_QUANT", "0") == "1"
+                and lightop_plan is None
+                and not kv_fusion
+                and not _use_aiter
+                and not q_replicate_active
+                and _qkv_latent_packed.is_cuda
+                and _qkv_latent_packed.dtype == torch.bfloat16
+                and _qkv_latent_packed.ndim == 2
+                and _qkv_latent_packed.shape[0] > 0
+                and _qkv_latent_packed.is_contiguous()
+                and _qkv_latent_packed.shape[1]
+                == self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
+                and getattr(getattr(self.q_b_proj, "weight", None), "dtype", None)
+                == torch.int8
+                and not getattr(self, "_use_min_latency_q_b_gemm", False)
+            ):
+                from lightop.rmsnorm import (
+                    mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang as _lo_mla_norm_q,
+                )
+
+                _q_i8, _q_sc = _lo_mla_norm_q(
+                    _qkv_latent_packed,
+                    self.q_a_layernorm.weight,
+                    self.kv_a_layernorm.weight,
+                    self.q_a_layernorm.variance_epsilon,
+                    self.kv_a_layernorm.variance_epsilon,
+                )
+                # _qkv_latent_packed q & kv slices were normalized in-place.
+                if self.use_dsa:
+                    q_lora = q
+                q = (_q_i8, _q_sc, _qkv_latent_packed.dtype)
+            elif lightop_plan is not None:
                 q = self.q_a_layernorm(q)
             # overlap qk norm
             elif self.alt_stream is not None and get_is_capture_mode():
@@ -859,12 +892,46 @@ class DeepseekMLARocmForwardMixin:
                 )
                 q_nope_out = q_nope_out[:, :expected_m, :]
             else:
-                q_nope_out = rocm_absorb_q_bmm(
-                    self,
-                    q_nope,
-                    is_capture_mode=get_is_capture_mode(),
-                    forward_batch=forward_batch,
-                )
+                _hcu_q_all = None
+                if (
+                    _is_hcu
+                    and not _use_aiter
+                    and not kv_fusion
+                    and lightop_plan is None
+                    and self.rotary_emb is not None
+                    and self.w_kc.dtype == torch.bfloat16
+                    and q_nope.dtype == torch.bfloat16
+                    and q_nope.shape[0] > 0
+                    and not is_kv_b_lora_active(self)
+                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and not get_parallel().dcp_enabled
+                    and not dsa_use_prefill_cp(forward_batch)
+                    and not mla_use_prefill_cp(forward_batch)
+                    and os.environ.get("SGLANG_HCU_MLA_QCAT", "0") == "1"
+                ):
+                    _hcu_q_all = torch.empty(
+                        (
+                            q_nope.shape[0],
+                            self.num_local_heads,
+                            self.kv_lora_rank + self.qk_rope_head_dim,
+                        ),
+                        device=q_nope.device,
+                        dtype=torch.bfloat16,
+                    )
+                    q_nope_out = rocm_absorb_q_bmm(
+                        self,
+                        q_nope,
+                        is_capture_mode=get_is_capture_mode(),
+                        forward_batch=forward_batch,
+                        out=_hcu_q_all[..., : self.kv_lora_rank].transpose(0, 1),
+                    )
+                else:
+                    q_nope_out = rocm_absorb_q_bmm(
+                        self,
+                        q_nope,
+                        is_capture_mode=get_is_capture_mode(),
+                        forward_batch=forward_batch,
+                    )
 
             q_nope_out = q_nope_out.transpose(0, 1)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
@@ -919,7 +986,35 @@ class DeepseekMLARocmForwardMixin:
                 or self.current_attention_backend == "triton"
             )
         ):
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            _did_hcu_rope_qout = False
+            if (
+                locals().get("_hcu_q_all", None) is not None
+                and q_pe.dtype == torch.bfloat16
+                and k_pe.dtype == torch.bfloat16
+                and hasattr(self.rotary_emb, "cos_sin_cache")
+                and self.rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+                and q_pe.shape[-1] == self.qk_rope_head_dim
+            ):
+                try:
+                    import hcu_ops as _hcu_rope_ops
+                    _q_rope_dst = _hcu_q_all[..., self.kv_lora_rank :]
+                    _hcu_rope_ops.rope_qout(
+                        positions,
+                        q_pe,
+                        _q_rope_dst,
+                        k_pe,
+                        self.qk_rope_head_dim,
+                        self.rotary_emb.cos_sin_cache,
+                        self.rotary_emb.is_neox_style,
+                    )
+                    q_pe = _q_rope_dst
+                    _did_hcu_rope_qout = True
+                except Exception as _exc:
+                    if not hasattr(self, "_hcu_rope_qout_err_logged"):
+                        logger.warning("hcu_ops.rope_qout fallback: %s", _exc)
+                        self._hcu_rope_qout_err_logged = True
+            if not _did_hcu_rope_qout:
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         dsa_prefill_cp = dsa_use_prefill_cp(forward_batch)
         mla_prefill_cp = mla_use_prefill_cp(forward_batch)

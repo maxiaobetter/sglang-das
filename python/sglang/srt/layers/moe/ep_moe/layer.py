@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import torch
@@ -468,6 +469,53 @@ def m_grouped_i8_gemm_nt_masked_fake(
     return d
 
 
+import triton as _triton_ep_act
+import triton.language as _tl_ep_act
+
+
+@_triton_ep_act.jit
+def _hcu_persistent_silu_mul_quant_ep_kernel(
+    inp_ptr,
+    out_ptr,
+    scale_ptr,
+    masked_m_ptr,
+    T_cap: _tl_ep_act.constexpr,
+    D: _tl_ep_act.constexpr,
+    E: _tl_ep_act.constexpr,
+    NUM_CTAS: _tl_ep_act.constexpr,
+):
+    pid = _tl_ep_act.program_id(0)
+    e_offs = _tl_ep_act.arange(0, E)
+    counts = _tl_ep_act.load(masked_m_ptr + e_offs)
+    total = _tl_ep_act.sum(counts, axis=0)
+    cols = _tl_ep_act.arange(0, D)
+    row = pid
+    e_cur = 0
+    prefix = 0
+    while row < total:
+        c_e = _tl_ep_act.load(masked_m_ptr + e_cur)
+        while row >= prefix + c_e:
+            prefix += c_e
+            e_cur += 1
+            c_e = _tl_ep_act.load(masked_m_ptr + e_cur)
+        t_in_e = row - prefix
+        tok_idx = e_cur * T_cap + t_in_e
+        base_in = tok_idx * (2 * D)
+        x1_bf = _tl_ep_act.load(inp_ptr + base_in + cols)
+        x2_bf = _tl_ep_act.load(inp_ptr + base_in + D + cols)
+        x1 = x1_bf.to(_tl_ep_act.float32)
+        silu_bf = (x1 * _tl_ep_act.sigmoid(x1)).to(_tl_ep_act.bfloat16)
+        y = (silu_bf * x2_bf).to(_tl_ep_act.float32)
+        amax = _tl_ep_act.max(_tl_ep_act.abs(y), axis=0)
+        inv_s = _tl_ep_act.where(amax == 0.0, 0.0, 127.0 / amax)
+        v = y * inv_s
+        q = _tl_ep_act.where(v >= 0.0, _tl_ep_act.floor(v + 0.5), _tl_ep_act.ceil(v - 0.5))
+        q = _tl_ep_act.minimum(_tl_ep_act.maximum(q, -128.0), 127.0).to(_tl_ep_act.int8)
+        _tl_ep_act.store(out_ptr + tok_idx * D + cols, q)
+        _tl_ep_act.store(scale_ptr + tok_idx, amax / 127.0)
+        row += NUM_CTAS
+
+
 def fuse_silu_mul_quant_ep_wrapper(
     input: torch.Tensor,
     tokens_per_expert: Optional[torch.Tensor] = None,
@@ -475,6 +523,36 @@ def fuse_silu_mul_quant_ep_wrapper(
     topk: int = 1,
     expect_m: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        torch.version.hip is not None
+        and os.environ.get("SGLANG_HCU_PERSISTENT_EP_ACT", "0") == "1"
+        and input.ndim == 3
+        and input.dtype == torch.bfloat16
+        and input.is_contiguous()
+        and input.shape[0] == 32
+        and input.shape[2] == 4096
+        and tokens_per_expert is not None
+        and tokens_per_expert.dtype == torch.int32
+        and tokens_per_expert.is_contiguous()
+        and tokens_per_expert.numel() == 32
+        and num_local_tokens_tensor is None
+    ):
+        E, T_cap, H = input.shape
+        D = H // 2
+        out = torch.empty((E, T_cap, D), dtype=torch.int8, device=input.device)
+        scales = torch.empty((E, T_cap, 1), dtype=torch.float32, device=input.device)
+        _hcu_persistent_silu_mul_quant_ep_kernel[(288,)](
+            input,
+            out,
+            scales,
+            tokens_per_expert,
+            T_cap=T_cap,
+            D=D,
+            E=E,
+            NUM_CTAS=288,
+            num_warps=4,
+        )
+        return out, scales
     return fuse_silu_mul_quant_ep(
         input, tokens_per_expert, num_local_tokens_tensor, topk, expect_m
     )

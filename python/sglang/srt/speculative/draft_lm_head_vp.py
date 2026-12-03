@@ -3,11 +3,48 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import List, Sequence, Tuple
 
 import torch
 
 logger = logging.getLogger(__name__)
+
+try:
+    from hcu_ops import _C as _hcu_C
+except Exception:
+    _hcu_C = None
+
+_SKINNY_TUNE = {
+    (38720, 6144): (2, 2, 1),
+    (19360, 6144): (1, 1, 1),
+}
+
+
+def _try_skinny_mm_(x, w_kn, out):
+    if (
+        _hcu_C is None
+        or os.environ.get("SGLANG_HCU_DRAFT_VP_SKINNY", "0") != "1"
+        or x.dim() != 2
+        or w_kn.dim() != 2
+        or x.dtype != torch.bfloat16
+        or w_kn.dtype != torch.bfloat16
+    ):
+        return None
+    m, k = x.shape
+    if w_kn.shape[0] != k or w_kn.stride(1) != 1 or x.stride(1) != 1:
+        return None
+    n = w_kn.shape[1]
+    if out.shape != (m, n) or out.dtype != torch.bfloat16 or out.stride(1) != 1:
+        return None
+    if (x.stride(0) | w_kn.stride(0) | out.stride(0)) % 8:
+        return None
+    cfg = _SKINNY_TUNE.get((n, k), (1, 1, 1))
+    try:
+        _hcu_C.skinny_nn(x, w_kn, out, cfg[0], cfg[1], cfg[2], False)
+        return out
+    except Exception:
+        return None
 
 
 def build_node_local_vp_groups(
@@ -253,11 +290,12 @@ class DraftLMHeadVocabParallelTop1:
             group=self.process_group,
         )
 
-        torch.mm(
-            self.gathered_hidden,
-            self.weight_shard_t,
-            out=self.local_logits,
-        )
+        if _try_skinny_mm_(self.gathered_hidden, self.weight_shard_t, self.local_logits) is None:
+            torch.mm(
+                self.gathered_hidden,
+                self.weight_shard_t,
+                out=self.local_logits,
+            )
         if logit_scale is not None:
             self.local_logits.mul_(logit_scale)
         if final_logit_softcapping:

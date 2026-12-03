@@ -796,6 +796,60 @@ class RMSNorm(BaseFusedOp):
         )
         return (quant, scale, out), (x if residual is None else residual)
 
+    def forward_with_lightop_int8_per_token_quant(
+        self, x, residual=None, post_residual_addition=None
+    ):
+        """Return ((INT8, scale, BF16), residual) using rms_norm_dynamic_per_token_quant_sglang."""
+        compatible = (
+            _is_hcu
+            and self._forward_method == self.forward_hip
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and post_residual_addition is None
+            and not self.cast_x_before_out_mul
+            and self.variance_size_override is None
+            and not self.fp32_residual
+            and self.override_orig_dtype is None
+            and not getattr(self, "x_pad_to_multiple", 0)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[0] > 0
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+            and self.weight.dtype == x.dtype
+            and self.weight.device == x.device
+            and self.weight.is_contiguous()
+            and self.weight.shape == (x.shape[1],)
+            and self.weight.data_ptr() % 16 == 0
+        )
+        if residual is not None:
+            compatible = compatible and (
+                residual.dtype == x.dtype
+                and residual.device == x.device
+                and residual.shape == x.shape
+                and residual.is_contiguous()
+                and residual.data_ptr() % 16 == 0
+                and residual.data_ptr() != x.data_ptr()
+            )
+        if not compatible:
+            if residual is None:
+                return self(x), x
+            return self(x, residual, post_residual_addition)
+        from lightop.rmsnorm import rms_norm_dynamic_per_token_quant_sglang as _lo_int8_norm_q
+
+        out = x.clone() if residual is None else x
+        quant, scale = _lo_int8_norm_q(
+            out,
+            self.weight,
+            self.variance_epsilon,
+            torch.int8,
+            residual,
+            True,
+        )
+        return (quant, scale, out), (x if residual is None else residual)
+
     def forward_hip(
         self,
         x: torch.Tensor,
