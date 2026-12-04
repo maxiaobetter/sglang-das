@@ -1618,6 +1618,7 @@ class Envs:
     SGLANG_ENABLE_HCU_CONCAT_MLA_ABSORB_Q = EnvBool(False)
     # gfx938 draft-only, bit-preserving concat for validated per-DP BS1-5 layouts.
     SGLANG_HCU_DRAFT_CONCAT = EnvBool(False)
+    SGLANG_HCU_DRAFT_VP_AITER_GATHER = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
