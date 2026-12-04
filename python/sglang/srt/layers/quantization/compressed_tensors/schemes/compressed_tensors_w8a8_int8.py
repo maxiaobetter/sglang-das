@@ -30,6 +30,7 @@ from sglang.srt.utils import get_bool_env_var, is_cuda, is_hcu
 
 _use_fused_rms_quant = get_bool_env_var("SGLANG_USE_FUSED_RMS_QUANT")
 _use_fused_silu_mul_quant = get_bool_env_var("SGLANG_USE_FUSED_SILU_MUL_QUANT")
+_use_aiter = get_bool_env_var("SGLANG_USE_AITER")
 
 __all__ = ["CompressedTensorsW8A8Int8", "NPUCompressedTensorsW8A8Int8"]
 
@@ -305,21 +306,26 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.dtype],
         bias: Optional[torch.Tensor],
         input_quant_args: Optional[list[torch.Tensor]] = None,
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
         # TODO: add cutlass_scaled_mm_azp support
-        if _use_fused_rms_quant and input_quant_args is not None:
+        if isinstance(x, tuple) and len(x) == 3:
+            x_q, x_scale, _out_dtype = x
+        elif _use_fused_rms_quant and input_quant_args is not None:
             assert len(input_quant_args) == 2
             x_q, x_scale = input_quant_args
+            _out_dtype = x.dtype
         elif _use_fused_silu_mul_quant and silu_quant_args is not None:
             x_q, x_scale = silu_quant_args
+            _out_dtype = x.dtype
         else:
             x_q, x_scale = per_token_quant_int8(x)
+            _out_dtype = x.dtype
 
-        # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias)
+        # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=_out_dtype, bias=bias)
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]
@@ -362,7 +368,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 x_scale,
                 layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -372,7 +378,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -381,7 +387,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         else:
@@ -390,7 +396,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
 
@@ -418,3 +424,30 @@ class NPUCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
 
     def apply_weights(self, layer, x, bias):
         return self.kernel.apply(layer, x, bias)
+
+
+def supports_lightop_int8_input_quant(layer) -> bool:
+    """Check that the linear accepts dynamic per-token INT8 activation tuples."""
+    if not _is_hcu or _use_aiter or layer is None:
+        return False
+
+    method = getattr(layer, "quant_method", None)
+    scheme = getattr(layer, "scheme", None)
+    if type(scheme) is CompressedTensorsW8A8Int8:
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsLinearMethod,
+        )
+
+        return (
+            isinstance(method, CompressedTensorsLinearMethod)
+            and scheme.strategy == QuantizationStrategy.CHANNEL
+            and scheme.input_symmetric
+            and not scheme.is_static_input_scheme
+            and getattr(layer, "input_scale", None) is None
+            and getattr(getattr(layer, "weight", None), "dtype", None) == torch.int8
+            and getattr(getattr(layer, "weight_scale", None), "dtype", None)
+            == torch.float32
+        )
+
+    supports = getattr(method, "supports_lightop_int8_input_quant", None)
+    return supports is not None and supports(layer)

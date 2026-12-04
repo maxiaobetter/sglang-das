@@ -591,15 +591,18 @@ class LayerCommunicator:
         if hidden_states.shape[0] == 0:
             residual = hidden_states
         elif (
-            quant_format == "lightop_fp8_per_token"
+            quant_format in ("lightop_int8_per_token", "lightop_fp8_per_token")
             and self._communicate_simple_fn is CommunicateSimpleFn._trivial
             and not get_attn_tp_context().input_scattered
             and not getattr(hidden_states, "_sglang_needs_allreduce_fusion", False)
         ):
-            hidden_states, residual = (
-                self.input_layernorm.forward_with_lightop_per_token_quant(
-                    hidden_states, residual, post_residual_addition
-                )
+            norm_quant = (
+                self.input_layernorm.forward_with_lightop_int8_per_token_quant
+                if quant_format == "lightop_int8_per_token"
+                else self.input_layernorm.forward_with_lightop_per_token_quant
+            )
+            hidden_states, residual = norm_quant(
+                hidden_states, residual, post_residual_addition
             )
         else:
             if (
@@ -825,10 +828,25 @@ class LayerCommunicator:
         residual: torch.Tensor,
         forward_batch: ForwardBatch,
         cache=None,
-        lightop_quant: bool = False,
+        lightop_quant: bool | str = False,
     ):
         if (
-            lightop_quant
+            lightop_quant == "int8"
+            and self._communicate_with_all_reduce_and_layer_norm_fn
+            is CommunicateWithAllReduceAndLayerNormFn._simple
+            and not get_attn_tp_context().input_scattered
+            and hidden_states.shape[0] > 0
+            and not CommunicateWithAllReduceAndLayerNormFn._skip_layernorm(
+                forward_batch
+            )
+        ):
+            return (
+                self.post_attention_layernorm.forward_with_lightop_int8_per_token_quant(
+                    hidden_states, residual
+                )
+            )
+        if (
+            lightop_quant is True
             and self._communicate_with_all_reduce_and_layer_norm_fn
             is CommunicateWithAllReduceAndLayerNormFn._simple
             and not get_attn_tp_context().input_scattered
@@ -1138,12 +1156,14 @@ class CommunicateWithAllReduceAndLayerNormFn:
 
     @staticmethod
     def _use_bailing_rms_quant(forward_batch: ForwardBatch) -> bool:
-        return _use_fused_bailing_rms_quant and forward_batch.rms_quant_flag
+        return _use_fused_bailing_rms_quant and getattr(
+            forward_batch, "rms_quant_flag", False
+        )
 
     @staticmethod
     def _skip_layernorm(forward_batch: ForwardBatch) -> bool:
         return (
-            _use_fused_rms_quant and forward_batch.rms_quant_flag
+            _use_fused_rms_quant and getattr(forward_batch, "rms_quant_flag", False)
         ) or CommunicateWithAllReduceAndLayerNormFn._use_bailing_rms_quant(
             forward_batch
         )
