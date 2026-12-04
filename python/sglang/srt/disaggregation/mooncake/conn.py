@@ -110,6 +110,8 @@ class TransferInfo:
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
     spec_metadata: Optional[dict] = None
+    # Prefill-local decision for this peer, set before its first chunk.
+    stream_dsa_index_k: bool = dataclasses.field(default=False, init=False)
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 
@@ -252,6 +254,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.enable_trace = server_args.enable_trace
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # Owned LayerSplit Index-K uses the same physical pages as MLA KV.
+            # Keep the final-only path for host restores, virtual pages, and
+            # PD_HIDDEN chunks that can be parked and processed out of order.
+            self.stream_dsa_index_k = (
+                envs.SGLANG_DISAGG_STREAM_DSA_INDEX_K.get()
+                and get_parallel().enable_dsa_cache_layer_split
+                and self.attn_cp_size > 1
+                and StateType.DSA in args.state_types
+                and StateType.PD_HIDDEN not in args.state_types
+                and not self.enable_staging
+                and self.dcp_size == 1
+                and not get_memory().enable_hierarchical_cache
+                and not get_memory().enable_unified_memory
+                and not get_memory().enable_unified_cache_external_linker
+                and not get_memory().enable_hisparse
+            )
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
             # Per-room count of chunks not yet transferred; teardown waits for
@@ -1681,21 +1699,53 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """State types whose page lists are positional and must not be truncated."""
         return st in (StateType.SWA_RING, StateType.C128_STATE)
 
+    def _can_stream_dsa_for_req(
+        self, req: TransferInfo, peer: Optional[KVArgsRegisterInfo]
+    ) -> bool:
+        if (
+            not self.stream_dsa_index_k
+            or req.is_dummy
+            or peer is None
+            or peer.dst_dcp_size != 1
+            or req.decode_prefix_len
+            or req.dst_device_kv_indices is not None
+        ):
+            return False
+
+        src_types = self.kv_args.state_types
+        # Peers without type metadata use the sender's positional layout.
+        dst_types = peer.dst_state_types or src_types
+        dsa_components = [i for i, st in enumerate(dst_types) if st == StateType.DSA]
+        return len(dsa_components) == src_types.count(StateType.DSA) and all(
+            i < len(req.dst_state_indices)
+            and len(req.dst_state_indices[i]) == len(req.dst_kv_indices)
+            for i in dsa_components
+        )
+
     def maybe_send_extra(
         self,
         req: TransferInfo,
-        prefill_state_indices: List,
+        prefill_state_indices: Optional[List],
         executor: concurrent.futures.ThreadPoolExecutor,
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+        *,
+        dsa_chunk: Optional[TransferKVChunk] = None,
     ):
         rc = 0
+        prefill_state_indices = prefill_state_indices or []
         # Share the destination metadata contract used by _send_pd_hidden_packet.
         dynamic_dst = (req.spec_metadata or {}).get("pp_slice", {}).get("dynamic_dst")
         state_types = getattr(self.kv_args, "state_types", [])
         for i, st in enumerate(state_types):
-            indices = (
-                prefill_state_indices[i] if i < len(prefill_state_indices) else None
-            )
+            state_chunk = dsa_chunk if st == StateType.DSA else None
+            if state_chunk is not None:
+                indices = state_chunk.prefill_kv_indices
+                if len(indices) == 0:
+                    continue
+            else:
+                indices = (
+                    prefill_state_indices[i] if i < len(prefill_state_indices) else None
+                )
             if indices is None:
                 continue
             src_data_ptrs = self.kv_args.state_data_ptrs[i]
@@ -1778,6 +1828,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if dst_component_index < len(req.dst_state_indices)
                 else []
             )
+            if state_chunk is not None:
+                # Decode lists all Index-K pages. This path requires a zero
+                # Decode prefix, so its offsets match the KV chunk cursor.
+                dst_indices = dst_indices[state_chunk.index_slice]
 
             if st == StateType.MAMBA:
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(
@@ -2701,39 +2755,41 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             )
                             break
 
-                        if kv_chunk.is_last_chunk:
-                            if kv_chunk.state_indices and not skip_state:
-                                state_rc = self.maybe_send_extra(
-                                    req,
-                                    self._without_pd_hidden_state(
-                                        kv_chunk.state_indices
-                                    ),
-                                    executor,
-                                    target_rank_registration_info,
+                        stream_dsa = req.stream_dsa_index_k
+                        final_state_indices = (
+                            kv_chunk.state_indices if kv_chunk.is_last_chunk else None
+                        )
+                        if not skip_state and (
+                            final_state_indices
+                            or (stream_dsa and len(kv_chunk.prefill_kv_indices) > 0)
+                        ):
+                            state_rc = self.maybe_send_extra(
+                                req,
+                                self._without_pd_hidden_state(final_state_indices),
+                                executor,
+                                target_rank_registration_info,
+                                dsa_chunk=kv_chunk if stream_dsa else None,
+                            )
+                            if state_rc != 0:
+                                with self.session_lock:
+                                    self.session_failures[req.mooncake_session_id] += 1
+                                    self.failed_sessions.add(req.mooncake_session_id)
+                                self.record_failure(
+                                    kv_chunk.room,
+                                    f"Failed to send state components of {kv_chunk.room} to "
+                                    f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}",
                                 )
-                                if state_rc != 0:
-                                    with self.session_lock:
-                                        self.session_failures[
-                                            req.mooncake_session_id
-                                        ] += 1
-                                        self.failed_sessions.add(
-                                            req.mooncake_session_id
-                                        )
-                                    self.record_failure(
-                                        kv_chunk.room,
-                                        f"Failed to send state components of {kv_chunk.room} to "
-                                        f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}",
-                                    )
-                                    self.update_status(kv_chunk.room, KVPoll.Failed)
-                                    self.sync_status_to_decode_endpoint(
-                                        req.endpoint,
-                                        req.dst_port,
-                                        req.room,
-                                        KVPoll.Failed,
-                                        prefill_unique_rank,
-                                    )
-                                    break
+                                self.update_status(kv_chunk.room, KVPoll.Failed)
+                                self.sync_status_to_decode_endpoint(
+                                    req.endpoint,
+                                    req.dst_port,
+                                    req.room,
+                                    KVPoll.Failed,
+                                    prefill_unique_rank,
+                                )
+                                break
 
+                        if kv_chunk.is_last_chunk:
                             # Only the last chunk we need to send the aux data
                             ret = self.send_aux(
                                 req,
@@ -2996,6 +3052,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         self.transfer_infos[room] = {}
 
                     transfer_info = TransferInfo.from_zmq(waiting_req_bytes)
+                    transfer_info.stream_dsa_index_k = self._can_stream_dsa_for_req(
+                        transfer_info,
+                        self.decode_kv_args_table.get(mooncake_session_id),
+                    )
                     self.transfer_infos[room][mooncake_session_id] = transfer_info
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
@@ -3334,6 +3394,13 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
         self._source_event = None
         self._pd_hidden_chunk_meta = None
         self._init_trace_ctx()
+
+    def init(self, num_kv_indices: int, aux_index: Optional[int] = None):
+        super().init(num_kv_indices, aux_index)
+        peers = self.kv_mgr.transfer_infos.get(self.bootstrap_room, {})
+        self.stream_dsa_index_k = any(
+            peer.stream_dsa_index_k for peer in peers.values()
+        )
 
     def set_source_event(self, source_event) -> None:
         self._source_event = source_event
