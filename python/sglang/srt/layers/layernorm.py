@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.srt.batch_invariant_ops import (
     is_batch_invariant_mode_enabled,
     rms_norm_batch_invariant,
@@ -179,6 +179,27 @@ logger = logging.getLogger(__name__)
 
 _lightop_norm_quant = None
 _lightop_norm_quant_widths = ()
+
+
+def lightop_int8_norm_quant_enabled() -> bool:
+    return _is_hcu and (
+        envs.SGLANG_GLM_INT8_NORM_QUANT.get()
+        or get_bool_env_var("SGLANG_HCU_FUSED_INT8_NORM_QUANT")
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_lightop_int8_norm_quant():
+    try:
+        from lightop import rmsnorm
+
+        getattr(rmsnorm.op, "rms_norm_dynamic_per_token_quant_sglang")
+        return rmsnorm.rms_norm_dynamic_per_token_quant_sglang
+    except (ImportError, AttributeError, OSError) as exc:
+        logger.warning("LightOp INT8 norm quant unavailable: %s", exc)
+        return None
+
+
 if (
     _is_hcu
     and (envs.SGLANG_GLM_OPT_DECODE.get() or envs.SGLANG_GLM_LIGHTOP_FUSIONS.get())
@@ -736,19 +757,19 @@ class RMSNorm(BaseFusedOp):
             output = output.reshape(original_shape)
         return output
 
-    def forward_with_lightop_per_token_quant(
+    def _uses_hip_forward(self) -> bool:
+        return (
+            not torch.compiler.is_compiling()
+            and get_fused_op_backend() is None
+            and (self._forward_method or self.dispatch_forward()) == self.forward_hip
+        )
+
+    def _can_use_lightop_quant_base(
         self, x, residual=None, post_residual_addition=None
     ):
-        """Return ((FP8, scale, BF16), residual), or the original BF16 path.
-
-        The caller checks the consuming linear's quantization scheme. No tensor
-        cache or module state is used to pass activations between operators.
-        """
         compatible = (
-            _lightop_norm_quant is not None
-            and self._forward_method == self.forward_hip
-            and not torch.compiler.is_compiling()
-            and not is_batch_invariant_mode_enabled()
+            not is_batch_invariant_mode_enabled()
+            and self._uses_hip_forward()
             and not get_exec().deterministic.enable_deterministic_inference
             and post_residual_addition is None
             and not self.cast_x_before_out_mul
@@ -760,10 +781,6 @@ class RMSNorm(BaseFusedOp):
             and x.dtype == torch.bfloat16
             and x.ndim == 2
             and x.shape[0] > 0
-            # Older fused kernels round the residual before normalization.
-            # Only use widths with verified FP32 residual-sum semantics.
-            and x.shape[1] in _lightop_norm_quant_widths
-            and x.is_contiguous()
             and x.data_ptr() % 16 == 0
             and self.weight.dtype == x.dtype
             and self.weight.device == x.device
@@ -771,8 +788,8 @@ class RMSNorm(BaseFusedOp):
             and self.weight.shape == (x.shape[1],)
             and self.weight.data_ptr() % 16 == 0
         )
-        if residual is not None:
-            compatible = compatible and (
+        if compatible and residual is not None:
+            compatible = (
                 residual.dtype == x.dtype
                 and residual.device == x.device
                 and residual.shape == x.shape
@@ -780,6 +797,19 @@ class RMSNorm(BaseFusedOp):
                 and residual.data_ptr() % 16 == 0
                 and residual.data_ptr() != x.data_ptr()
             )
+        return compatible
+
+    def forward_with_lightop_per_token_quant(
+        self, x, residual=None, post_residual_addition=None
+    ):
+        """Return ((FP8, scale, BF16), residual), or the original BF16 path."""
+        compatible = (
+            _lightop_norm_quant is not None
+            and self._can_use_lightop_quant_base(x, residual, post_residual_addition)
+            # Only use widths with the expected FP32 residual-sum semantics.
+            and x.shape[1] in _lightop_norm_quant_widths
+            and x.is_contiguous()
+        )
         if not compatible:
             if residual is None:
                 return self(x), x
@@ -795,6 +825,37 @@ class RMSNorm(BaseFusedOp):
             update_input=True,
         )
         return (quant, scale, out), (x if residual is None else residual)
+
+    def forward_with_lightop_int8_per_token_quant(
+        self, x, residual=None, post_residual_addition=None
+    ):
+        """Return ((INT8, scale, BF16), residual), or the original BF16 path."""
+        compatible = (
+            lightop_int8_norm_quant_enabled()
+            and self._can_use_lightop_quant_base(x, residual, post_residual_addition)
+            and 0 < x.shape[1] <= 8192
+            and x.shape[1] % 16 == 0
+            and (residual is None or x.is_contiguous())
+        )
+        norm_quant = _get_lightop_int8_norm_quant() if compatible else None
+        if norm_quant is None:
+            if residual is None:
+                return self(x), x
+            return self(x, residual, post_residual_addition)
+        x_in = x.contiguous() if residual is None else x
+        out = torch.empty_like(x_in)
+        residual_out = x if residual is None else torch.empty_like(x)
+        quant, scale = norm_quant(
+            x_in,
+            self.weight,
+            self.variance_epsilon,
+            quant_dtype=torch.int8,
+            residual=residual,
+            update_input=False,
+            norm_output=out,
+            residual_output=residual_out if residual is not None else None,
+        )
+        return (quant, scale, out), residual_out
 
     def forward_hip(
         self,

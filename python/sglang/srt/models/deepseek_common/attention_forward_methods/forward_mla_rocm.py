@@ -10,6 +10,7 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -29,6 +30,7 @@ from sglang.srt.layers.dcp import (
     cp_lse_ag_out_rs_mla,
     dcp_a2a_lse_reduce,
 )
+from sglang.srt.layers.layernorm import lightop_int8_norm_quant_enabled
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
@@ -125,6 +127,19 @@ if (
         )
     except (ImportError, AttributeError, OSError) as exc:
         logger.warning("LightOp MLA fusion unavailable; using original path: %s", exc)
+
+
+@lru_cache(maxsize=1)
+def _get_lightop_mla_qkv_int8_quant():
+    try:
+        from lightop import rmsnorm
+
+        getattr(rmsnorm.op, "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang")
+        return rmsnorm.mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang
+    except (ImportError, AttributeError, OSError) as exc:
+        logger.warning("LightOp MLA INT8 QKV norm quant unavailable: %s", exc)
+        return None
+
 
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
@@ -649,13 +664,10 @@ class DeepseekMLARocmForwardMixin:
         topk_indices = None
         kv_fusion = False
         if self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
+            packed_qkv = get_attn_tp_context().fetch_qkv_latent()
+            q, latent_cache = packed_qkv.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                dim=-1,
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
@@ -677,9 +689,61 @@ class DeepseekMLARocmForwardMixin:
                     forward_batch, latent_cache, positions
                 )
 
-            # Defer only KV RMSNorm; the indexer still consumes normalized Q.
-            if lightop_plan is not None:
-                q = self.q_a_layernorm(q)
+            use_int8_q = False
+            if (
+                lightop_int8_norm_quant_enabled()
+                and self.use_dsa
+                and not _use_aiter
+                and not q_replicate_active
+                and not dsa_use_prefill_cp(forward_batch)
+                and not mla_use_prefill_cp(forward_batch)
+                and 0 < self.q_lora_rank <= 8192
+                and self.q_lora_rank % 16 == 0
+                and self.q_a_layernorm._can_use_lightop_quant_base(q)
+            ):
+                from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+                    supports_lightop_int8_input_quant,
+                )
+
+                use_int8_q = supports_lightop_int8_input_quant(self.q_b_proj)
+
+            qkv_int8_quant = None
+            if (
+                use_int8_q
+                and lightop_plan is None
+                and not kv_fusion
+                and 0 < self.kv_lora_rank <= 8192
+                and self.kv_lora_rank % 16 == 0
+                and packed_qkv.is_contiguous()
+                and packed_qkv.stride(0) % 8 == 0
+                and self.kv_a_layernorm._can_use_lightop_quant_base(k_nope)
+            ):
+                qkv_int8_quant = _get_lightop_mla_qkv_int8_quant()
+
+            if qkv_int8_quant is not None:
+                q_quant, q_scale = qkv_int8_quant(
+                    packed_qkv,
+                    self.q_a_layernorm.weight,
+                    self.kv_a_layernorm.weight,
+                    self.q_a_layernorm.variance_epsilon,
+                    self.kv_a_layernorm.variance_epsilon,
+                )
+                # Preserve the separate RMSNorm outputs' layout for the indexer
+                # and cache writer after normalizing both packed slices in place.
+                q_lora = q.contiguous()
+                k_nope = k_nope.contiguous()
+                q = (q_quant, q_scale, q.dtype)
+            elif lightop_plan is not None:
+                # The plan owns KV RMSNorm. The indexer still needs normalized Q.
+                if use_int8_q:
+                    q, _ = self.q_a_layernorm.forward_with_lightop_int8_per_token_quant(
+                        q
+                    )
+                    if isinstance(q, tuple):
+                        q_quant, q_scale, q_lora = q
+                        q = (q_quant, q_scale, q_lora.dtype)
+                else:
+                    q = self.q_a_layernorm(q)
             # overlap qk norm
             elif self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
@@ -762,6 +826,9 @@ class DeepseekMLARocmForwardMixin:
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = k_nope.unsqueeze(1)
+                    if isinstance(q, tuple) and q[0].dtype == torch.int8:
+                        q[0].record_stream(self.alt_stream)
+                        q[1].record_stream(self.alt_stream)
                     q = self.q_b_proj_forward(q)
                 if self.should_run_indexer(prev_topk_indices):
                     topk_indices = self.indexer(

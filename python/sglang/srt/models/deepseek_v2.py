@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -29,6 +30,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.attention.dsv4 import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
@@ -36,6 +38,7 @@ from sglang.kernels.ops.attention.dsv4 import (
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
@@ -89,7 +92,7 @@ from sglang.srt.layers.cp.utils import is_cp_v2_active
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
 )
-from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layernorm import RMSNorm, lightop_int8_norm_quant_enabled
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -216,6 +219,7 @@ from sglang.srt.utils import (
     BumpAllocator,
     LazyValue,
     add_prefix,
+    get_bool_env_var,
     is_non_idle_and_non_empty,
     make_layers,
     use_intel_amx_backend,
@@ -255,6 +259,20 @@ from sglang.kernels.ops.gemm.fused_a_gemm import (
 )
 
 logger = logging.getLogger(__name__)
+
+_Int8LinearInput = tuple[torch.Tensor, torch.Tensor, torch.dtype]
+
+
+@lru_cache(maxsize=1)
+def _get_lightop_int8_silu_mul_quant():
+    try:
+        from lightop.fuse_silu_mul_quant import fuse_silu_mul_quant
+
+        return fuse_silu_mul_quant
+    except (ImportError, AttributeError, OSError) as exc:
+        logger.warning("LightOp INT8 SiLU-mul-quant unavailable: %s", exc)
+        return None
+
 
 # One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
 _moe_quant_once_logged = False
@@ -325,14 +343,21 @@ class DeepseekV2MLP(nn.Module):
         x,
         forward_batch=None,
         gemm_output_zero_allocator: BumpAllocator = None,
-        gateup_pre_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        gateup_pre_quant: Optional[
+            Tuple[torch.Tensor, torch.Tensor] | _Int8LinearInput
+        ] = None,
     ):
         if (
-            getattr(self, "_lightop_norm_input", False)
-            and envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-            and isinstance(x, tuple)
+            isinstance(x, tuple)
             and len(x) == 3
             and isinstance(x[2], torch.Tensor)
+            and (
+                (x[0].dtype == torch.int8 and lightop_int8_norm_quant_enabled())
+                or (
+                    getattr(self, "_lightop_norm_input", False)
+                    and envs.SGLANG_LIGHTOP_NORM_QUANT.get()
+                )
+            )
         ):
             quant, scale, x = x
             if gateup_pre_quant is None:
@@ -483,6 +508,44 @@ class DeepseekV2MLP(nn.Module):
                 x = gate_up.new_empty((M, N // 2))
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
+            if (
+                _is_hcu
+                and (
+                    envs.SGLANG_GLM_INT8_SILU_QUANT.get()
+                    or get_bool_env_var("SGLANG_HCU_FUSED_SILU_QUANT")
+                )
+                and isinstance(self.act_fn, SiluAndMul)
+                and not torch.compiler.is_compiling()
+                and not is_batch_invariant_mode_enabled()
+                and not get_exec().deterministic.enable_deterministic_inference
+                and get_fused_op_backend() is None
+                # SiluAndMul uses forward_cuda for the HCU implementation.
+                and (self.act_fn._forward_method or self.act_fn.dispatch_forward())
+                == self.act_fn.forward_cuda
+                and gate_up.is_cuda
+                and gate_up.ndim == 2
+                and gate_up.shape[0] > 0
+                and gate_up.shape[1] > 0
+                and gate_up.shape[1] % 32 == 0
+                and (gate_up.shape[1] <= 32768 or gate_up.shape[1] % 64 == 0)
+                and gate_up.dtype == torch.bfloat16
+                and gate_up.is_contiguous()
+            ):
+                from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+                    supports_lightop_int8_input_quant,
+                )
+
+                down_proj = self.down_proj
+                if (
+                    supports_lightop_int8_input_quant(down_proj)
+                    and down_proj.input_is_parallel
+                    and (not down_proj.reduce_results or down_proj.tp_size == 1)
+                    and not down_proj.use_decode_attn_tp
+                    and (silu_quant := _get_lightop_int8_silu_mul_quant()) is not None
+                ):
+                    q_act, scale_act = silu_quant(gate_up)
+                    quantized = (q_act, scale_act, gate_up.dtype)
+                    return down_proj(quantized)[0]
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -688,6 +751,19 @@ class DeepseekV2MoE(nn.Module):
             if _is_hcu and not envs.SGLANG_ROCM_USE_MULTI_STREAM.get()
             else alt_stream
         )
+        self._hcu_shared_ov_stream = None
+        if _is_hcu and envs.SGLANG_HCU_SHARED_COMBINE_OVERLAP.get() == "1":
+            if alt_stream is not None:
+                self._hcu_shared_ov_stream = alt_stream
+            else:
+                _dev_idx = torch.cuda.current_device()
+                if not hasattr(DeepseekV2MoE, "_hcu_shared_ov_streams"):
+                    DeepseekV2MoE._hcu_shared_ov_streams = {}
+                if _dev_idx not in DeepseekV2MoE._hcu_shared_ov_streams:
+                    DeepseekV2MoE._hcu_shared_ov_streams[_dev_idx] = torch.cuda.Stream()
+                self._hcu_shared_ov_stream = DeepseekV2MoE._hcu_shared_ov_streams[
+                    _dev_idx
+                ]
         self.is_nextn = is_nextn
 
         n_hash_layers = getattr(config, "num_hash_layers", 0)
@@ -1003,6 +1079,17 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
         skip_shared_experts: bool = False,
     ) -> torch.Tensor:
+        shared_pre_quant = None
+        if (
+            isinstance(hidden_states, tuple)
+            and len(hidden_states) == 3
+            and isinstance(hidden_states[2], torch.Tensor)
+            and hidden_states[0].dtype == torch.int8
+            and lightop_int8_norm_quant_enabled()
+        ):
+            quant, scale, hidden_states = hidden_states
+            shared_pre_quant = (quant, scale, hidden_states.dtype)
+
         from sglang.srt.layers.moe.mega_moe import forward_mega_moe, should_use_mega_moe
 
         if should_use_mega_moe(self, hidden_states):
@@ -1045,6 +1132,7 @@ class DeepseekV2MoE(nn.Module):
                     input_ids,
                     input_ids_global=input_ids_global,
                     forward_batch=forward_batch,
+                    shared_pre_quant=shared_pre_quant,
                 )
             else:
                 return self.forward_normal(
@@ -1054,10 +1142,14 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global=input_ids_global,
                     skip_shared_experts=skip_shared_experts,
                     forward_batch=forward_batch,
+                    shared_pre_quant=shared_pre_quant,
                 )
         else:
             return self.forward_deepep(
-                hidden_states, forward_batch, input_ids_global=input_ids_global
+                hidden_states,
+                forward_batch,
+                input_ids_global=input_ids_global,
+                shared_pre_quant=shared_pre_quant,
             )
 
     def forward_normal_dual_stream(
@@ -1067,6 +1159,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids: Optional[torch.Tensor] = None,
         input_ids_global: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
+        shared_pre_quant: Optional[_Int8LinearInput] = None,
     ) -> torch.Tensor:
         # Note(kpham-sgl): issue order satisfies 3 constraints:
         # - no stream explosion: main (routed) issued before alt block -> capture reuses 1 alt stream;
@@ -1143,9 +1236,14 @@ class DeepseekV2MoE(nn.Module):
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
-                pre_quant_input=pre_quant_input,
+                pre_quant_input=(
+                    pre_quant_input if pre_quant_input is not None else shared_pre_quant
+                ),
                 forward_batch=forward_batch,
             )
+            if shared_pre_quant is not None and pre_quant_input is None:
+                shared_pre_quant[0].record_stream(self.alt_stream)
+                shared_pre_quant[1].record_stream(self.alt_stream)
 
         current_stream.wait_stream(self.alt_stream)
 
@@ -1184,6 +1282,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
         skip_shared_experts: bool = False,
         forward_batch: Optional[ForwardBatch] = None,
+        shared_pre_quant: Optional[_Int8LinearInput] = None,
     ) -> torch.Tensor:
         if hasattr(self, "shared_experts") and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1199,6 +1298,7 @@ class DeepseekV2MoE(nn.Module):
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
         shared_output = None
+        shared_gateup_pre_quant = shared_pre_quant
         if hidden_states.shape[0] > 0:
             # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
             # the shared expert also runs here on the same tensor.
@@ -1207,6 +1307,8 @@ class DeepseekV2MoE(nn.Module):
                 if skip_shared_experts
                 else self._maybe_quant_moe_input_once(hidden_states)
             )
+            if pre_quant_input is not None:
+                shared_gateup_pre_quant = pre_quant_input
             if (
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
@@ -1215,7 +1317,7 @@ class DeepseekV2MoE(nn.Module):
                 shared_output = self._forward_shared_experts(
                     hidden_states,
                     gemm_output_zero_allocator,
-                    pre_quant_input=pre_quant_input,
+                    pre_quant_input=shared_gateup_pre_quant,
                     forward_batch=forward_batch,
                 )
             # router_logits: (num_tokens, n_experts)
@@ -1251,8 +1353,12 @@ class DeepseekV2MoE(nn.Module):
                     shared_output = self._forward_shared_experts(
                         hidden_states,
                         gemm_output_zero_allocator,
+                        pre_quant_input=shared_pre_quant,
                         forward_batch=forward_batch,
                     )
+                    if shared_pre_quant is not None:
+                        shared_pre_quant[0].record_stream(self.alt_stream)
+                        shared_pre_quant[1].record_stream(self.alt_stream)
 
                 pre_combine_hook_handle.remove()
 
@@ -1301,7 +1407,7 @@ class DeepseekV2MoE(nn.Module):
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
-                pre_quant_input=pre_quant_input,
+                pre_quant_input=shared_gateup_pre_quant,
                 forward_batch=forward_batch,
             )
 
@@ -1384,6 +1490,7 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
+        shared_pre_quant: Optional[_Int8LinearInput] = None,
     ) -> torch.Tensor:
         shared_output = None
         shared_stream = self.alt_stream
@@ -1407,18 +1514,39 @@ class DeepseekV2MoE(nn.Module):
             sbo_enabled_flag and SboFlags.enable_combine_shared_two_stream_overlap()
         )
 
+        _hcu_combine_overlap = (
+            _is_hcu
+            and self._hcu_shared_ov_stream is not None
+            and get_moe_a2a_backend().is_deepep()
+            and not sbo_enabled_flag
+            and self.num_fused_shared_experts == 0
+            and hidden_states.shape[0] > 0
+            and not is_in_breakable_cuda_graph()
+            and not is_in_tc_piecewise_cuda_graph()
+            and get_is_capture_mode()
+            and not envs.SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO.get()
+        )
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+            if (
+                not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and not _hcu_combine_overlap
+            ):
                 if shared_stream is not None:
                     shared_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(shared_stream):
                         shared_output = self._forward_shared_experts(
-                            hidden_states, forward_batch=forward_batch
+                            hidden_states,
+                            pre_quant_input=shared_pre_quant,
+                            forward_batch=forward_batch,
                         )
                         if prefill_stream is not None:
                             hidden_states.record_stream(shared_stream)
+                        if shared_pre_quant is not None:
+                            shared_pre_quant[0].record_stream(shared_stream)
+                            shared_pre_quant[1].record_stream(shared_stream)
                         shared_output.record_stream(shared_stream)
                         shared_event = shared_stream.record_event()
                     if is_in_breakable_cuda_graph():
@@ -1430,7 +1558,9 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(
-                        hidden_states, forward_batch=forward_batch
+                        hidden_states,
+                        pre_quant_input=shared_pre_quant,
+                        forward_batch=forward_batch,
                     )
             topk_kwargs = (
                 {"input_ids": input_ids_global}
@@ -1461,7 +1591,9 @@ class DeepseekV2MoE(nn.Module):
             def _deepep_dispatch_hook(dispatcher: BaseDispatcher):
                 nonlocal shared_output
                 shared_output = self._forward_shared_experts(
-                    hidden_states, forward_batch=forward_batch
+                    hidden_states,
+                    pre_quant_input=shared_pre_quant,
+                    forward_batch=forward_batch,
                 )
                 for handle in deepep_dispatch_hook_handle:
                     handle.remove()
@@ -1539,7 +1671,9 @@ class DeepseekV2MoE(nn.Module):
                     dispatcher.meta_overlap_args["compute_num_sms"]
                 ):
                     shared_output = self._forward_shared_experts(
-                        hidden_states, forward_batch=forward_batch
+                        hidden_states,
+                        pre_quant_input=shared_pre_quant,
+                        forward_batch=forward_batch,
                     )
 
                 pre_combine_hook_handle.remove()
@@ -1607,14 +1741,62 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
+        hcu_combine_hooks = ()
+        if _hcu_combine_overlap:
+            _ov_stream = self._hcu_shared_ov_stream
+            _hcu_ov_sm_cap = int(envs.SGLANG_HCU_COMBINE_OVERLAP_SMS.get())
+            if _hcu_ov_sm_cap <= 0:
+                _hcu_ov_sm_cap = None
+
+            def _hcu_pre_combine_hook(
+                dispatcher: BaseDispatcher, combine_input: CombineInput
+            ):
+                nonlocal shared_output
+                _ov_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(_ov_stream):
+                    # Leave SMs available for DeepEP combine to poll RDMA.
+                    with deep_gemm_wrapper.configure_deep_gemm_num_sms(_hcu_ov_sm_cap):
+                        shared_output = self._forward_shared_experts(
+                            hidden_states,
+                            pre_quant_input=shared_pre_quant,
+                            forward_batch=forward_batch,
+                        )
+                    hidden_states.record_stream(_ov_stream)
+                    if shared_pre_quant is not None:
+                        shared_pre_quant[0].record_stream(_ov_stream)
+                        shared_pre_quant[1].record_stream(_ov_stream)
+                    if shared_output is not None:
+                        shared_output.record_stream(_ov_stream)
+
+            def _hcu_post_combine_hook(
+                dispatcher: BaseDispatcher, out_hidden_states: torch.Tensor
+            ):
+                torch.cuda.current_stream().wait_stream(_ov_stream)
+                if shared_output is not None:
+                    shared_output.record_stream(torch.cuda.current_stream())
+
+            hcu_combine_hooks = (
+                self.experts.dispatcher.register_pre_combine_hook(
+                    _hcu_pre_combine_hook
+                ),
+                self.experts.dispatcher.register_post_combine_hook(
+                    _hcu_post_combine_hook
+                ),
+            )
+
+        try:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+            )
+        finally:
+            for hook in hcu_combine_hooks:
+                hook.remove()
 
         if (
             hidden_states.shape[0] > 0
             and not sbo_enabled_flag
+            and not _hcu_combine_overlap
             and self.num_fused_shared_experts == 0
             and shared_stream is not None
             and not is_in_breakable_cuda_graph()
@@ -1644,7 +1826,9 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states,
         gemm_output_zero_allocator: BumpAllocator = None,
-        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pre_quant_input: Optional[
+            Tuple[torch.Tensor, torch.Tensor] | _Int8LinearInput
+        ] = None,
         forward_batch: Optional[ForwardBatch] = None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
@@ -2278,13 +2462,18 @@ class DeepseekV2AttentionMLA(
         prev_topk_indices: Optional[torch.Tensor] = None,
     ):
         if (
-            self._lightop_glm_fusions
-            and envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-            and isinstance(hidden_states, tuple)
+            isinstance(hidden_states, tuple)
             and len(hidden_states) == 3
             and isinstance(hidden_states[2], torch.Tensor)
+            and (
+                (
+                    hidden_states[0].dtype == torch.int8
+                    and lightop_int8_norm_quant_enabled()
+                )
+                or (self._lightop_glm_fusions and envs.SGLANG_LIGHTOP_NORM_QUANT.get())
+            )
         ):
-            # AttentionInputs retains (FP8, scale, BF16) for QKV projection;
+            # AttentionInputs retains (quant, scale, BF16) for QKV projection;
             # the DSA indexer consumes the BF16 activation directly.
             hidden_states = hidden_states[2]
         if self.attn_mha.kv_b_proj is None:
@@ -2428,11 +2617,16 @@ class DeepseekV2AttentionMLA(
     ):
         assert self.q_lora_rank is not None
         if (
-            self._lightop_glm_fusions
-            and envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-            and isinstance(hidden_states, tuple)
+            isinstance(hidden_states, tuple)
             and len(hidden_states) == 3
             and isinstance(hidden_states[2], torch.Tensor)
+            and (
+                (
+                    hidden_states[0].dtype == torch.int8
+                    and lightop_int8_norm_quant_enabled()
+                )
+                or (self._lightop_glm_fusions and envs.SGLANG_LIGHTOP_NORM_QUANT.get())
+            )
         ):
             quant, scale, bf16 = hidden_states
             return self.fused_qkv_a_proj_with_mqa((quant, scale, bf16.dtype))[0]
@@ -2451,7 +2645,10 @@ class DeepseekV2AttentionMLA(
             )
         return self.fused_qkv_a_proj_with_mqa(hidden_states)[0]
 
-    def q_b_proj_forward(self, q_lora: torch.Tensor) -> torch.Tensor:
+    def q_b_proj_forward(
+        self,
+        q_lora: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | _Int8LinearInput,
+    ) -> torch.Tensor:
         if self._use_min_latency_q_b_gemm is None:
             self._use_min_latency_q_b_gemm = (
                 self._q_b_proj_verified_shape
@@ -2687,6 +2884,22 @@ class DeepseekV2DecoderLayer(nn.Module):
             ):
                 w.data = w.data.t().contiguous().t()
 
+    def _use_hcu_int8_norm_quant(self, forward_batch, linear):
+        if (
+            not lightop_int8_norm_quant_enabled()
+            or getattr(getattr(linear, "weight", None), "dtype", None) != torch.int8
+            or self.self_attn.dispatch_attn_forward_method(forward_batch)
+            != AttnForwardMethod.MLA_ROCM
+            or dsa_use_prefill_cp(forward_batch)
+            or mla_use_prefill_cp(forward_batch)
+        ):
+            return False
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+            supports_lightop_int8_input_quant,
+        )
+
+        return supports_lightop_int8_input_quant(linear)
+
     def _use_lightop_norm_quant(self, forward_batch, linear):
         if (
             not self.self_attn._lightop_glm_fusions
@@ -2735,12 +2948,19 @@ class DeepseekV2DecoderLayer(nn.Module):
                 forward_batch,
                 captured_last_layer_outputs=captured_last_layer_outputs,
                 quant_format=(
-                    "lightop_fp8_per_token"
-                    if self._use_lightop_norm_quant(
+                    "lightop_int8_per_token"
+                    if self._use_hcu_int8_norm_quant(
                         forward_batch,
                         getattr(self.self_attn, "fused_qkv_a_proj_with_mqa", None),
                     )
-                    else self._resolve_gfx95_quant_format()
+                    else (
+                        "lightop_fp8_per_token"
+                        if self._use_lightop_norm_quant(
+                            forward_batch,
+                            getattr(self.self_attn, "fused_qkv_a_proj_with_mqa", None),
+                        )
+                        else self._resolve_gfx95_quant_format()
+                    )
                 ),
             )
         )
@@ -2765,12 +2985,26 @@ class DeepseekV2DecoderLayer(nn.Module):
             forward_batch, next_full_attention_layer_id
         )
 
+        mlp_int8_linear = getattr(self.mlp, "gate_up_proj", None)
+        if (
+            isinstance(self.mlp, DeepseekV2MoE)
+            and self.mlp.num_fused_shared_experts == 0
+            and lightop_int8_norm_quant_enabled()
+            and not get_moe_a2a_backend().is_megamoe()
+        ):
+            mlp_int8_linear = getattr(
+                getattr(self.mlp, "shared_experts", None), "gate_up_proj", None
+            )
         hidden_states, residual = self.layer_communicator.prepare_mlp(
             hidden_states,
             residual,
             forward_batch,
-            lightop_quant=self._use_lightop_norm_quant(
-                forward_batch, getattr(self.mlp, "gate_up_proj", None)
+            lightop_quant=(
+                "int8"
+                if self._use_hcu_int8_norm_quant(forward_batch, mlp_int8_linear)
+                else self._use_lightop_norm_quant(
+                    forward_batch, getattr(self.mlp, "gate_up_proj", None)
+                )
             ),
         )
 

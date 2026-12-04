@@ -21,7 +21,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     process_model_config,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hcu, is_hip
 from sglang.srt.utils.common import ceil_align, ceil_div
 
 
@@ -81,9 +81,10 @@ def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int):
 def should_remap_pd_dsa_seed_to_local_slots() -> bool:
     """Whether a PD seed should enter the allocator-local fused TopK domain."""
     return (
-        is_cuda()
+        (is_cuda() or is_hcu())
         and envs.SGLANG_DSA_FUSE_TOPK.get()
         and get_disagg().disaggregation_mode == "decode"
+        and not get_disagg().disaggregation_decode_enable_radix_cache
         and not get_memory().enable_hisparse
         and not get_parallel().dcp_enabled
     )
@@ -97,7 +98,7 @@ def should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend: bool) -> bool:
     - Draft extend: fused TopK disabled.
 
     PD Decode worker:
-    - Draft decode / target verify / draft extend: fused TopK enabled.
+    - A PD seed can use fused TopK when its local slots stay valid across steps.
     """
     pd_index_share_seed = (
         get_disagg().disaggregation_mode != "null" and seed_dsa_topk_from_draft_extend
